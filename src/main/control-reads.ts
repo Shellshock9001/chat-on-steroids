@@ -515,7 +515,8 @@ async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown
       return !!id && responseTurnId(timeline, id) === turn;
     };
     const ends = interval.filter(event => event.kind === 'turn_end' && same(event));
-    if (!ends.some(event => event.kind === 'turn_end' && event.outcome === 'completed'))
+    const completed = ends.find(event => event.kind === 'turn_end' && event.outcome === 'completed');
+    if (!completed)
       return { state: 'pending' };
     const finals = interval.filter(event => event.kind === 'assistant_message' && event.final && !event.retracted && same(event));
     if (finals.length !== 1) return { state: finals.length > 1 ? 'ambiguous' : 'pending' };
@@ -526,8 +527,15 @@ async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown
       ? message.assetId ? await readOverflowText(sessionId, message.assetId) : null
       : message.text;
     if (!text?.trim()) return { state: 'pending' };
+    const started = interval.find(event => event.kind === 'turn_start' && same(event));
     return { state: 'complete', text: redactSecretText(text), messageId: final.messageId ?? null,
-      turnId: turn, inputId: id };
+      turnId: turn, inputId: id,
+      timings: {
+        inputCreatedAt: entry.createdAt,
+        inputDeliveredAt: entry.deliveredAt ?? null,
+        turnStartedAt: started?.time ?? null,
+        turnCompletedAt: completed.time
+      } };
   });
 }
 

@@ -654,6 +654,11 @@ describe('input outbox', () => {
     const result = await call(`/v1/inputs/${id}/answer`);
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({state:'complete',inputId:id,turnId:'lesson-turn',text:lesson});
+    expect(result.body.timings).toMatchObject({
+      inputCreatedAt:expect.any(Number),inputDeliveredAt:expect.any(Number),
+      turnStartedAt:timestamp+1,turnCompletedAt:timestamp+3
+    });
+    expect(result.body.timings.turnCompletedAt-result.body.timings.turnStartedAt).toBe(2);
     expect((await call(`/v1/inputs/${id}/answer?limit=1`)).status).toBe(400);
     expect((await call(`/v1/inputs/${id}/answer`,{})).status).toBe(401);
     expect((await call(`/v1/inputs/${randomUUID()}/answer`)).status).toBe(404);
