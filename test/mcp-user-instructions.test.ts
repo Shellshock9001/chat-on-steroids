@@ -101,9 +101,9 @@ describe('the user’s own connector instructions', () => {
       expect(text).not.toContain('Pipe foreach output');
     }
   });
-  it('starts with the coding guidance and explains connectors once beside the local tools without a setup link', () => {
+  it('explains actual connectors without assigning a coding role or setup link', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
-    expect(text.startsWith('You are a coding agent working with the user through Chat On Steroids.')).toBe(true);
+    expect(text).not.toMatch(/You are a coding agent|As a coding agent/);
     const intro = text.split('\n').find(line => line.startsWith('Use the connected tools as needed:'))!;
     expect(intro).toContain('Chat On Steroids Core for files');
     expect(intro).toContain('Chat On Steroids Desktop for background browser tabs');
@@ -121,8 +121,8 @@ describe('the user’s own connector instructions', () => {
   });
   it('adapts upstream instructions without unsupported facilities and projects live tools', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
-    expect(text).toContain('Do not settle for a partial or "helpful enough" solution');
-    expect(text).toContain('look for AGENTS.md');
+    expect(text).not.toContain('Do not settle for a partial');
+    expect(text).not.toContain('# Rules for getting work done');
     expect(text).not.toMatch(/functions\.|tool_search|approval auto-review|user-requested computer shutdown/);
     expect(text).toContain('/skills/<id>/SKILL.md');
     expect(text).not.toContain('Use update_plan');

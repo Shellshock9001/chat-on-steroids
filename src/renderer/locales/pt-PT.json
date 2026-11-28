@@ -3488,7 +3488,7 @@
   "Writing style": "Estilo de escrita",
   "How it writes answers, technical explanations and pull request descriptions.": "Como escreve respostas, explicações técnicas e descrições de pull requests.",
   "Saved when you leave the editor and used from the next new chat. Leave it empty to send no writing style at all.": "Guardado quando sai do editor e usado a partir do próximo chat novo. Deixe vazio para não enviar nenhum estilo de escrita.",
-  "New chats use the built-in text.": "Os novos chats usam o texto incorporado.",
+  "No CoS style override.": "Sem estilo imposto pelo CoS.",
   "Saved. New chats leave this part out.": "Guardado. Os novos chats deixam esta parte de fora.",
   "Saved. New chats use your text.": "Guardado. Os novos chats usam o seu texto.",
   "Changed and put back in this answer: no net change.": "Alterado e reposto nesta resposta: nenhuma alteração líquida.",

@@ -10,7 +10,6 @@
  * that server does not have, which is exactly the confusion the split exists to end.
  */
 
-import { codingInstructions } from './coding-instructions.js';
 import { skillCatalogInstructions } from '../skills.js';
 import { listSkillLibrary, skillLibraryInstructions } from '../skill-library.js';
 import type { SkillLibrary } from '../../shared/skills.js';
@@ -103,7 +102,6 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
     `command=${caps.command ? 'on' : 'off'}`
   ].join(' ');
   const lines = [
-    codingInstructions({ personality: config.ui.chatPersonality, writingStyle: config.ui.chatWritingStyle }),
     skills,
     '',
     '# Local tools',
@@ -180,7 +178,11 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
   if (caps.screen || caps.control) lines.push(
     `For pages already open in the user's browser, discover "${surfaceDefinition('desktop').connectorName}" and use browser_tabs list, then browser_snapshot on the returned tabId. DOM reading works without attach, including protected ChatGPT tabs. format:dom adds attributes and layout. External browser plugins can start a separate empty browser on about:blank and do not share these tabs or handles.`
   );
-  lines.push('', CODE_MODE_INSTRUCTIONS, ...userInstructions());
+  lines.push('', CODE_MODE_INSTRUCTIONS);
+  const personality=config.ui.chatPersonality?.trim(), writingStyle=config.ui.chatWritingStyle?.trim();
+  if(personality) lines.push('', "The user's selected personality preference:", personality);
+  if(writingStyle) lines.push('', "The user's selected writing preference:", writingStyle);
+  lines.push(...userInstructions());
   return lines.join('\n');
 }
 

@@ -1234,7 +1234,7 @@ function connectorSuffixValid(): string | null {
   $('connectorSuffixError').hidden = valid;
   return valid ? value : null;
 }
-/** #1856: the built-in text is saved as absent, so a later release's wording reaches it; empty leaves the part out. */
+/** An empty preference means no CoS style override. */
 function chatStyleDraft(id: 'chatPersonality' | 'chatWritingStyle', fallback: string): string | undefined {
   const value = $<HTMLTextAreaElement>(id).value.trim();
   return value === fallback.trim() ? undefined : value;
@@ -1957,10 +1957,9 @@ function apply(next: AppState): void {
   applyValue($<HTMLTextAreaElement>('customContinue'), config.ui.customContinue ?? '', previousState ? previousState.config.ui.customContinue ?? '' : undefined);
   applyValue($<HTMLTextAreaElement>('chatPersonality'), config.ui.chatPersonality ?? DEFAULT_CHAT_PERSONALITY, previousState ? previousState.config.ui.chatPersonality ?? DEFAULT_CHAT_PERSONALITY : undefined);
   applyValue($<HTMLTextAreaElement>('chatWritingStyle'), config.ui.chatWritingStyle ?? DEFAULT_CHAT_WRITING_STYLE, previousState ? previousState.config.ui.chatWritingStyle ?? DEFAULT_CHAT_WRITING_STYLE : undefined);
-  // What new chats get, as saved: the built-in text, the person's own, or nothing (Haz on #1859).
+  // Both absent and an explicitly cleared preference mean no override.
   for (const [id, saved] of [['chatPersonality', config.ui.chatPersonality], ['chatWritingStyle', config.ui.chatWritingStyle]] as const) {
-    ui($(`${id}State`), 'textContent', () => saved === undefined ? t('New chats use the built-in text.')
-      : saved === '' ? t('Saved. New chats leave this part out.') : t('Saved. New chats use your text.'));
+    ui($(`${id}State`), 'textContent', () => saved?.trim() ? t('Saved. New chats use your text.') : t('No CoS style override.'));
   }
   // An address that is not on this computer is never saved, so it stays in the field with its
   // error until the person fixes it; the error always matches what the field holds.

@@ -307,10 +307,10 @@ const commandAllowlistRuleSchema = z.string().max(MAX_COMMAND_ALLOWLIST_RULE_CHA
 });
 
 /** The damaged phone server is said once per start: the schema runs on every config read. */
-/** #1856: a damaged saved chat style falls back to the built-in text, said once per load and never with its content. */
+/** A damaged saved style is ignored, reported without its content. */
 function chatStyleField(field: 'chatPersonality' | 'chatWritingStyle') {
   return z.string().max(MAX_CHAT_STYLE_CHARS).optional().catch(({ input }) => {
-    logWarn(`config: the saved ui.${field} was damaged (${typeof input === 'string' ? 'too long' : 'not text'}); new chats use the built-in text`);
+    logWarn(`config: the saved ui.${field} was damaged (${typeof input === 'string' ? 'too long' : 'not text'}); new chats use no CoS style override`);
     return undefined;
   });
 }
