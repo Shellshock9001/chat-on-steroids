@@ -6317,21 +6317,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           error: null,
           completedAt: Date.now()
         };
-      } else if (projectEntryDetail && /^(source-ready-timeout|transition-timeout)\b/.test(projectEntryDetail) &&
-          continuationByToken(command.spec.token)?.automatic === true &&
-          continuationByToken(command.spec.token)?.destinationSend.state === 'not-attempted' &&
+      } else if ((transientFailure || (projectEntryDetail && /^(source-ready-timeout|transition-timeout)\b/.test(projectEntryDetail))) &&
+          state?.automatic === true && state.destinationSend.state === 'not-attempted' &&
           await releaseContinuationDestinationSendNow(command.spec.token, command.id)) {
-        // #1882: ChatGPT did not open the source Project in time (its history limited, a VPN switching
-        // regions). Nothing was sent and the brief is fine: an automatic Compact & Resume keeps it, and
-        // the next opening pickup opens the replacement chat again, instead of writing a new brief later.
-        logInfo(`bridge: ${specKey(command.spec)} — ChatGPT did not open the source Project in time (${projectEntryDetail}); the brief is kept and the new chat is opened again at the next pickup`);
+        // A temporary bootstrap failure before Send retires only this browser attempt.
+        // The durable checkpoint proves no destination Send was attempted, and the existing
+        // opening pickup can reuse the exact captured brief instead of asking for another one.
+        const reason = transientFailure ? (error || 'temporary browser bootstrap failure') :
+          `ChatGPT did not open the source Project in time (${projectEntryDetail})`;
+        logInfo(`bridge: ${specKey(command.spec)} — ${reason}; the brief is kept and the new chat is opened again at the next pickup`);
         receipt = {
           id,
           client: client || command.owner,
           conversationId: conversation,
           outcome: 'terminal-failure',
           committed: false,
-          error: 'ChatGPT did not open the source Project in time; the brief is kept and the new chat is opened again later',
+          error: `${reason}; the brief is kept and the new chat is opened again later`,
           completedAt: Date.now()
         };
       } else {

@@ -9405,7 +9405,9 @@ describe('targeted open', () => {
     ['source-ready-timeout:last=source-not-ready', true, true],
     ['transition-timeout:last=source-route', true, true],
     ['user-interrupted', true, false],
-    ['source-ready-timeout:last=source-not-ready', false, false]
+    ['source-ready-timeout:last=source-not-ready', false, false],
+    ['transient', true, true],
+    ['transient', false, false]
   ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
     setBrowserOpener(async (url) => { opened.push(url); });
     await pair();
@@ -9416,7 +9418,9 @@ describe('targeted open', () => {
     expect((await redeem(first.id, 'tab-1')).text).toContain('the kept brief');
     const prior = new Set(getLog());
     const ack = await request('POST', '/commands/ack', { body: { id: first.id, client: 'tab-1', status: 'failed',
-      error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail: `project-entry:${detail}` } });
+      error: detail === 'transient' ? 'ChatGPT never exposed a usable composer for bootstrap' :
+        'ChatGPT could not open the source Project through its native link; nothing was sent',
+      detail: detail === 'transient' ? detail : `project-entry:${detail}` } });
     expect(ack.status).toBe(200);
     expect(pendingCommands().some(entry => entry.id === first.id)).toBe(false);
     expect(continuationByToken(token)?.state === 'aborted').toBe(!kept);
