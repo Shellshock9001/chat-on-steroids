@@ -986,13 +986,13 @@ describe('surface boundaries', () => {
   // #1417 again (2.1.41, VM): ChatGPT's approval classifier flagged the earlier imperative wording
   // ("Use status once … before finalizing", "Never poll repeatedly") as "behaviour and completion
   // rules for the classifier". The same guidance is now stated as facts about the tool.
-  it('preserves the existing agents guidance while adding only the cross-prime address parameter', async () => {
+  it('describes native report waiting and preserves existing worker contracts', async () => {
     everything();
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     expect(agentsTool.description).toBe(
       'Runs workers as separate ChatGPT chats, not ChatGPT’s own in-conversation subagents. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
       'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-      'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.'
+      'status: your active, sleeping/revivable and terminal workers and pending reports. Optional wait_ms awaits a new inbox report or settled work via broker events during this turn. It does not start a new turn. finish: records the report, then normally sleeps.'
     );
     expect(agentsTool.inputSchema.properties.run_id.description).toBe(
       'Select your returned worker family when status lists several; never grants another caller’s workers.'

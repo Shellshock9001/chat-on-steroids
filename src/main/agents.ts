@@ -1369,6 +1369,48 @@ export function statusForCaller(caller: Caller): CallerSwarmStatus {
     freeWorkerSlots: getConfig().multiAgent.maxWorkers };
 }
 
+export type CallerReportWait = 'available' | 'settled' | 'timeout' | 'interrupted';
+
+/**
+ * Await an observation from the existing broker. The MCP kernel remains
+ * the only owner of inbox offer and acknowledgement.
+ */
+export function waitForCallerReport(caller: Caller, waitMs: number, signal?: AbortSignal): Promise<CallerReportWait> {
+  if (!Number.isSafeInteger(waitMs) || waitMs <= 0 || waitMs > 2_147_483_647)
+    throw new RangeError('wait_ms must be a positive supported timer duration');
+  return new Promise((resolveWait, rejectWait) => {
+    let closed = false;
+    const close = () => {
+      if (closed) return false;
+      closed = true;
+      clearTimeout(timer);
+      unsubscribe();
+      signal?.removeEventListener('abort', interrupt);
+      return true;
+    };
+    const done = (reason: CallerReportWait) => { if (close()) resolveWait(reason); };
+    const interrupt = () => done('interrupted');
+    const inspect = () => {
+      if (closed) return;
+      try {
+        const { self, state } = statusForCaller(caller);
+        if (!self || self.state === 'detached' || hasStopped(self.state)) return done('settled');
+        // Earlier offers are acknowledged by the kernel, not by this wait.
+        if (self.pending > self.awaitingAck) return done('available');
+        if (!state.running || !state.agents.some(peer => peer.id !== self.id && occupiesSlot(peer.state)))
+          return done('settled');
+      } catch (error) {
+        if (close()) rejectWait(error);
+      }
+    };
+    const unsubscribe = onSwarmChange(inspect);
+    const timer = setTimeout(() => done('timeout'), waitMs);
+    signal?.addEventListener('abort', interrupt, { once: true });
+    if (signal?.aborted) interrupt();
+    else inspect();
+  });
+}
+
 /**
  * Who is calling, or null.
  *

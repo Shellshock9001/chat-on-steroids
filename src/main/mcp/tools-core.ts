@@ -129,6 +129,7 @@ import {
   requestWorkerBootstraps,
   requestWorkerRevivals,
   statusForCaller,
+  waitForCallerReport,
   stageFinishAgent,
   stageMessages,
   stagePrimeMessage,
@@ -150,7 +151,9 @@ import {
   awaitFreshCallOrigin,
   recordAgentMessage
 } from '../session/recorder.js';
-import { findSessionByConversation, readRecentEvents } from '../session/store.js';
+import { findSessionByConversation, getSession, readRecentEvents } from '../session/store.js';
+import { onSessionChange } from '../session/recorder.js';
+import { hasEligibleToolInput, onInputChange } from '../session/input.js';
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
@@ -1273,10 +1276,11 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
       description:
         'Runs workers as separate ChatGPT chats, not ChatGPT’s own in-conversation subagents. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
         'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-        'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
+        'status: your active, sleeping/revivable and terminal workers and pending reports. Optional wait_ms awaits a new inbox report or settled work via broker events during this turn. It does not start a new turn. finish: records the report, then normally sleeps.',
       inputSchema: z.object({
         action: z.enum(['spawn', 'message', 'status', 'finish']).describe('What to do.'),
         run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
+        wait_ms: z.number().int().positive().max(2_147_483_647).optional().describe('status: optional bounded event wait in milliseconds when a report is needed; omit for immediate status.'),
         context: z
           .string()
           .max(4000)
@@ -1353,7 +1357,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           )
       })
       .superRefine((input, ctx) => {
-        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result', message: string): void => {
+        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result' | 'wait_ms', message: string): void => {
           if (input[field] !== undefined) ctx.addIssue({ code: 'custom', path: [field], message });
         };
         if (input.action !== 'spawn') {
@@ -1367,6 +1371,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           reject('text', 'text is only valid with action=message');
         }
         if (input.action !== 'finish') reject('result', 'result is only valid with action=finish');
+        if (input.action !== 'status') reject('wait_ms', 'wait_ms is only valid with action=status');
       })
       .strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -1578,6 +1583,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         // Status describes only this exact caller's family. No family is a normal empty
         // result, independent of whether another prime has workers; discovery grants no role.
         const caller = await callerNow(startedAt, { runId: input.run_id });
+        const waited = input.wait_ms === undefined ? undefined : await waitForAgentStatus(caller, input.wait_ms);
         await measureSleepingWorkers(caller);
         const status = statusForCaller(caller);
         const me = status.self;
@@ -1593,6 +1599,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             ? `Select one of your worker families with run_id.${familyNotice}`
             : 'No workers or retained worker history belong to this caller. Use agents action=spawn if the task needs workers.' }],
           structuredContent: { action: 'status', run_id: null, self: null, agents: [], free_worker_slots: status.freeWorkerSlots,
+            ...(waited ? { wait_outcome: waited } : {}),
             ...(families.length > 1 ? { available_runs: families } : {}) }
         };
         const failed = state.agents.filter((info) => info.state === 'failed');
@@ -1657,7 +1664,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 // A status check is a glance, not a stopping point. Without this the table reads
                 // like an answer to hand back to the user, and a prime that has just looked at its
                 // workers stops mid-run to report what it saw.
-                familyNotice + '\n\nThis is the current stats, keep working.'
+                familyNotice + (waited ? '\n\nReport wait: ' + waited + '.' : '')
             }
           ],
           structuredContent: {
@@ -1665,6 +1672,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
             run_id: status.runId,
             self: me.id,
             free_worker_slots: slots,
+            ...(waited ? { wait_outcome: waited } : {}),
             ...(families.length > 1 ? { available_runs: families } : {}),
             agents: state.agents.map((info) => ({
               id: info.id,
@@ -1683,6 +1691,45 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
       });
     }
   );
+}
+
+/** Release a report wait for real user input or a change of the admitted turn. */
+async function waitForAgentStatus(caller: Caller, waitMs: number) {
+  const sessionId = caller.sessionId;
+  if (!sessionId) return waitForCallerReport(caller, waitMs);
+  const initial = await getSession(sessionId);
+  if (!initial?.activeTurnId || initial.conversationId !== caller.conversationId) return 'interrupted' as const;
+  const controller = new AbortController();
+  let checking = false;
+  let dirty = false;
+  let closed = false;
+  const check = async () => {
+    if (closed) return;
+    if (checking) { dirty = true; return; }
+    checking = true;
+    try {
+      do {
+        dirty = false;
+        const current = await getSession(sessionId);
+        if (current?.activeTurnId !== initial.activeTurnId || current?.conversationId !== initial.conversationId ||
+            await hasEligibleToolInput(sessionId)) {
+          controller.abort();
+          return;
+        }
+      } while (dirty && !closed);
+    } catch { controller.abort(); }
+    finally { checking = false; }
+  };
+  const stopInput = onInputChange(() => { void check(); });
+  const stopSession = onSessionChange(() => { void check(); });
+  try {
+    await check();
+    return await waitForCallerReport(caller, waitMs, controller.signal);
+  } finally {
+    closed = true;
+    stopInput();
+    stopSession();
+  }
 }
 
 /**

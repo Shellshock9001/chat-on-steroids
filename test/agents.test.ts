@@ -111,6 +111,7 @@ const {
   swarmState,
   swarmStateForCaller,
   statusForCaller,
+  waitForCallerReport,
   waitingForSubAgents,
   REVIEW_MAX_MS,
   REVIEW_TEXT_CHARS,
@@ -123,7 +124,7 @@ const {
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
-const { createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
+const { createSession, appendEvent, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
   '../src/main/session/store.js'
 );
 const { recordChatObservations, resetRecorderForTests } = await import('../src/main/session/recorder.js');
@@ -183,6 +184,52 @@ it('returns an empty exact-caller status without creating a family or exposing a
   expect(swarmStateForCaller(unrelated).agents).toEqual([]);
   expect(swarmStateForCaller(prime).agents).toHaveLength(2);
   expect(() => statusForCaller({ conversationId: null })).toThrow(/identity|conversation/i);
+});
+
+it('awaits a real scoped broker report without offering or acknowledging it', async () => {
+  startSwarm(1);
+  const worker = startWorker('worker-1');
+  const waiting = waitForCallerReport(prime, 1000);
+  finishAgent(worker.caller, 'actual report');
+  expect(await waiting).toBe('available');
+  expect(statusForCaller(prime).self).toMatchObject({ pending: 1, awaitingAck: 0 });
+  expect(offerMessagesForConversation(PRIME_CHAT)?.messages[0]?.text).toContain('actual report');
+});
+
+it('ignores unrelated family events and releases on a scoped message', async () => {
+  startSwarm(1);
+  const one = startWorker('worker-1');
+  const unrelated = { conversationId: 'unrelated-wait-prime' };
+  let resolved = false;
+  const waiting = waitForCallerReport(prime, 1000).then(value => { resolved = true; return value; });
+  startSwarm(1, unrelated);
+  await Promise.resolve();
+  expect(resolved).toBe(false);
+  sendMessage(one.caller, PRIME_ID, 'relevant observation');
+  expect(await waiting).toBe('available');
+});
+
+it('returns immediately for settled work and supports a bounded wait and interruption', async () => {
+  expect(await waitForCallerReport(prime, 1000)).toBe('settled');
+  startSwarm(1);
+  startWorker('worker-1');
+  expect(await waitForCallerReport(prime, 5)).toBe('timeout');
+  const controller = new AbortController();
+  const waiting = waitForCallerReport(prime, 1000, controller.signal);
+  controller.abort();
+  expect(await waiting).toBe('interrupted');
+});
+
+it('does not treat a previously offered report as fresh', async () => {
+  startSwarm(2);
+  const one = startWorker('worker-1');
+  const two = startWorker('worker-2');
+  finishAgent(one.caller, 'first report');
+  expect(offerMessagesForConversation(PRIME_CHAT)?.messages).toHaveLength(1);
+  const waiting = waitForCallerReport(prime, 1000);
+  sendMessage(two.caller, PRIME_ID, 'second report');
+  expect(await waiting).toBe('available');
+  expect(statusForCaller(prime).self).toMatchObject({ pending: 2, awaitingAck: 1 });
 });
 
 /**
@@ -3672,6 +3719,29 @@ describe('through the MCP endpoint', () => {
     expect(schema.properties.target_run_id).toBeDefined();
     // Revive is gone from the wire as well as from the broker: no field survives for it.
     expect(Object.keys(schema.properties)).not.toContain('agent');
+  });
+
+  it('returns a native broker report through the waiting MCP result', async () => {
+    const caller = { conversationId: 'c-native-report-wait' };
+    const session = await createSession({ conversationId: caller.conversationId });
+    const turnId = 'native-report-wait-turn';
+    await appendEvent(session.id, { source: 'extension', kind: 'turn_start', time: Date.now(), turnId });
+    expect((await getSession(session.id))?.activeTurnId).toBe(turnId);
+    startSwarm(1, caller);
+    const worker = startWorker('worker-1', 'c-native-report-worker');
+    const requestId = 'wfr_native_report_wait';
+    await recordChatObservations(caller.conversationId, [{ kind: 'tool_evidence', time: Date.now(), turnId,
+      calls: [{ messageId: 'native-report-wait-call', tool: 'agents', order: 0, answered: false, requestId }] }]);
+    let complete = false;
+    const waiting = agentsWithRequestId(requestId, 'status', { wait_ms: 3000 }).then(result => { complete = true; return result; });
+    await waitForRunningToolCall();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(complete, complete ? await waiting : '').toBe(false);
+    finishAgent(worker.caller, 'Report received through the actual MCP inbox');
+    const result = await waiting;
+    expect(result).toContain('Report wait: available.');
+    expect(result).toContain('Report received through the actual MCP inbox');
+    expect(statusForCaller(caller).self?.awaitingAck).toBe(1);
   });
 
   it('is identified by exact request-id evidence that arrived before the call it names', async () => {
