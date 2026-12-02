@@ -85,6 +85,28 @@ it('reads the September search-unit renderer without legacy message attributes',
   ]);
 });
 
+it('reads the exact question id from the native search wrapper enclosing its shell slot', () => {
+  const shell = document.createElement('main');
+  shell.setAttribute('data-app-shell-main-surface', '');
+  shell.innerHTML = `<div data-thread-find-target="conversation"><div data-turn-key="11111111-2222-4333-8444-555555555555">
+    <div data-content-search-turn-key="11111111-2222-4333-8444-555555555555">
+      <div data-chatgpt-search-unit-key="11111111-2222-4333-8444-555555555555:0:user" data-chatgpt-search-message-ids="11111111-2222-4333-8444-555555555555">
+        <div data-content-search-unit-key="11111111-2222-4333-8444-555555555555:0:user"><div data-user-message-bubble="true"><div class="whitespace-pre-wrap">Original question</div></div></div>
+      </div>
+    </div>
+  </div></div>`;
+  document.body.append(shell);
+  expect(api.messages()).toEqual([expect.objectContaining({ id: '11111111-2222-4333-8444-555555555555', role: 'user', text: 'Original question' })]);
+  const wrapper = shell.querySelector('[data-chatgpt-search-unit-key]')!;
+  wrapper.setAttribute('data-chatgpt-search-message-ids', 'replacement-native-id');
+  expect(api.messages()).toEqual([expect.objectContaining({ id: 'replacement-native-id', role: 'user' })]);
+  wrapper.setAttribute('data-chatgpt-search-message-ids', 'first-id second-id');
+  expect(api.messages()).toEqual([]);
+  wrapper.setAttribute('data-chatgpt-search-message-ids', 'replacement-native-id');
+  wrapper.setAttribute('data-chatgpt-search-unit-key', 'another-unit:0:user');
+  expect(api.messages()).toEqual([]);
+});
+
 describe('one native HTML edit for prepared text', () => {
   beforeEach(() => {
     document.execCommand = (command, _ui, value) => {

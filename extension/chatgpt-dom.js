@@ -563,7 +563,10 @@ var CLF_DOM = (() => {
   /** The explicit messages of one section: id, the role attribute, text. */
   function sectionRows(section) {
     const memo = memoOf(section);
-    if (memo && memo.rows) return memo.rows;
+    // A native search wrapper owns the id outside the shell slot. Its identity
+    // can change without a mutation inside the cached slot (including reparenting).
+    const wrapperId = enclosingSearchMessageId(section);
+    if (memo && memo.rows && memo.wrapperId === wrapperId) return memo.rows;
     const rows = [];
     const directHolder = section.matches?.(`[data-message-id], ${SHELL_UNIT}, [data-chatgpt-search-message-ids], [data-chatgpt-selection-message-id]`);
     const holders = [
@@ -579,7 +582,7 @@ var CLF_DOM = (() => {
       const readable = roleAttr === 'user' || roleAttr === 'assistant';
       rows.push({ id, roleAttr, text: readable ? messageText(node, roleAttr) : null, node });
     }
-    if (memo) memo.rows = rows;
+    if (memo) { memo.rows = rows; memo.wrapperId = wrapperId; }
     return rows;
   }
 
@@ -624,6 +627,18 @@ var CLF_DOM = (() => {
     if (key && !/^fallback-turn-\d+$/.test(key)) return key;
     return section.querySelector('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key') || null;
   }
+  function enclosingSearchMessageId(node) {
+    if (!node?.matches?.(SHELL_UNIT)) return null;
+    const key = node.getAttribute('data-content-search-unit-key');
+    const wrapper = node.parentElement;
+    // Live shell: the enclosing native search unit carries the exact message id
+    // and the inner slot repeats its key. Never infer an id from a turn/position
+    // or borrow it across another unit, exchange, or multiple message ids.
+    if (!key || !wrapper?.matches?.(SEARCH_TURN) || wrapper.getAttribute('data-chatgpt-search-unit-key') !== key ||
+        !node.closest(SHELL_TURN) || wrapper.closest(SHELL_TURN) !== node.closest(SHELL_TURN)) return null;
+    const ids = (wrapper.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/).filter(Boolean);
+    return ids.length === 1 ? ids[0] : null;
+  }
   function messageIdOf(node) {
     const explicit = node?.getAttribute?.('data-message-id');
     if (explicit) return explicit;
@@ -633,6 +648,8 @@ var CLF_DOM = (() => {
     const listed = node?.getAttribute?.('data-chatgpt-search-message-ids') || '';
     const listedId = listed.trim().split(/\s+/).find(Boolean);
     if (listedId) return listedId;
+    const enclosing = enclosingSearchMessageId(node);
+    if (enclosing) return enclosing;
     // The slot's layout key is not a message UUID. Only a current same-exchange
     // MAIN stamp can join it to the actual typed item; stale stamps fail closed.
     const section = node?.closest?.(SHELL_TURN), turn = section?.getAttribute('data-clf-fiber-turn');

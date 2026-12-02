@@ -25395,7 +25395,7 @@ describe('ordinary Continue native recovery', () => {
       if (shown) expect(notes[0]).toMatchObject({ newestUser: expect.stringContaining(shown), documentSince: expect.any(Number) });
       else expect(notes[0]).not.toHaveProperty('newestUser');
     });
-  it.each(['idle', 'busy'] as const)('repairs a %s Continue whose fresh page-model scan cannot map the latest assistant turn', async scenario => {
+  it.each(['idle', 'busy', 'wrapped-question'] as const)('repairs a %s Continue whose fresh page-model scan cannot map the latest assistant turn', async scenario => {
     live = await harness(`https://chatgpt.com/c/${chat}`, {
       desktop_input: message => ({ ok: true, data: message.recoveryAction || message.authorize || message.ack || message.fail
         ? { ok: true } : { input: { id, owner: 'input-owner', text, model: null, reasoningEffort: null,
@@ -25424,7 +25424,15 @@ describe('ordinary Continue native recovery', () => {
       });
     };
     live.reply.set('repair_fiber', () => { if (recoveryStarted) mapped = true; return { ok: true }; });
-    userTurn(live.document, 'source', 'Complete the task');
+    if (scenario === 'wrapped-question') {
+      const shell = live.document.createElement('main');
+      shell.setAttribute('data-app-shell-main-surface', '');
+      shell.innerHTML = `<div data-thread-find-target="conversation"><div data-turn-key="m-source">
+        <div data-chatgpt-search-unit-key="m-source:0:user" data-chatgpt-search-message-ids="m-source">
+          <div data-content-search-unit-key="m-source:0:user"><div data-user-message-bubble="true"><div class="whitespace-pre-wrap">Complete the task</div></div></div>
+        </div></div></div>`;
+      live.document.querySelector('#thread')!.append(shell);
+    } else userTurn(live.document, 'source', 'Complete the task');
     section = assistantTurn(live.document, 'native-answer', []);
     prose(live.document, section, 'native-progress', 'Inspecting the task.');
     if (scenario === 'busy') startGenerating(live.document, { send: false });
