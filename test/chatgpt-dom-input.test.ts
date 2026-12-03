@@ -26,6 +26,7 @@ interface DomApi {
   selectModelSettings(model: string | null, effort: string | null, current?: () => boolean): Promise<boolean>;
   uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[]): Promise<boolean>;
   messages(): Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string | null }>;
+  nativeExchange(questionId: string): { question: string; endMessageId: string | null; messages: Array<{ messageId: string; rawText: string }> } | null;
   turns(): Array<{ id: string | null; role: string; node: HTMLElement; nodes: HTMLElement[] }>;
   toolBlocks(turn: ReturnType<DomApi['turns']>[number]): HTMLElement[];
   hideActivity(turn: ReturnType<DomApi['turns']>[number], covered: HTMLElement[]): void;
@@ -47,6 +48,26 @@ beforeEach(() => {
   button = document.querySelector('[data-testid="send-button"]')!;
 });
 afterEach(() => { dom.window.close(); vi.useRealTimers(); });
+
+it.each(['complete', 'running', 'conflicting-id', 'foreign-body', 'newer-question', 'ambiguous-question', 'missing-final'])(
+  'observes only the exact native response exchange (%s)', scenario => {
+    const question = '11111111-2222-4333-8444-555555555555';
+    const answer = '22222222-3333-4444-8555-666666666666';
+    dom.reconfigure({ url: 'https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' });
+    const main = document.createElement('main');
+    main.setAttribute('data-app-shell-main-surface', '');
+    main.innerHTML = `<div data-thread-find-target="conversation"><div data-turn-key="${question}"><div data-talvt-turn-state="${scenario === 'running' ? 'running' : 'complete'}">
+      <div data-chatgpt-search-unit-key="${question}:0:user" data-chatgpt-search-message-ids="${question}" data-accepted-prompt-id="${question}"><div data-content-search-unit-key="${question}:0:user"><div class="whitespace-pre-wrap">Question</div></div></div>
+      <div data-content-search-unit-key="${question}:2:assistant" data-chatgpt-assistant-response data-chatgpt-search-unit-key="${question}:2:assistant" data-chatgpt-search-message-ids="${answer} ${scenario === 'conflicting-id' ? 'foreign' : answer}" ${scenario === 'missing-final' ? '' : 'data-final-response'}><div data-response-body="${scenario === 'foreign-body' ? 'foreign' : answer}"><div data-chatgpt-selection-message-id="${answer}"><div data-markdown-text-style="assistant-message">703</div></div></div></div>
+      ${scenario === 'ambiguous-question' ? '<div data-accepted-prompt-id="other"></div>' : ''}</div></div>
+      ${scenario === 'newer-question' ? '<div data-turn-key="newer"></div>' : ''}</div>`;
+    document.body.append(main);
+    const result = api.nativeExchange(question);
+    if (['conflicting-id', 'foreign-body', 'newer-question', 'ambiguous-question'].includes(scenario)) expect(result).toBeNull();
+    else expect(result).toMatchObject({ question, endMessageId: scenario === 'complete' ? answer : null,
+      messages: [{ messageId: answer, rawText: '703' }] });
+    expect(api.nativeExchange('unrelated-question')).toBeNull();
+  });
 function user(text: string) {
   const section = document.createElement('section');
   section.setAttribute('data-testid', 'conversation-turn-1');

@@ -11631,6 +11631,35 @@ describe('a content script reloaded into a turn already in flight', () => {
     data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, ...data }
   });
 
+  it('records the accepted native exchange without React data or a witnessed Stop control', async () => {
+    const chat = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const inputId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+    const question = '11111111-2222-4333-8444-555555555555';
+    const answer = '22222222-3333-4444-8555-666666666666';
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => activity({ activeTurnId: null, userAnchors: [{ seq: 1, time: 1700000000000, messageId: question }],
+        unopenedInput: { inputId, messageId: question } })
+    }, document => {
+      document.querySelector('#thread')!.innerHTML = `<main data-app-shell-main-surface><div data-thread-find-target="conversation"><div data-turn-key="${question}"><div data-talvt-turn-state="complete">
+        <div data-chatgpt-search-unit-key="${question}:0:user" data-chatgpt-search-message-ids="${question}" data-accepted-prompt-id="${question}"><div data-content-search-unit-key="${question}:0:user"><div class="whitespace-pre-wrap">Calculate 37 times 19</div></div></div>
+        <div data-content-search-unit-key="${question}:2:assistant" data-chatgpt-assistant-response data-chatgpt-search-unit-key="${question}:2:assistant" data-chatgpt-search-message-ids="${answer} ${answer}" data-final-response><div data-response-body="${answer}"><div data-chatgpt-selection-message-id="${answer}"><div data-markdown-text-style="assistant-message">703 SMILE_NATIVE_OK</div></div></div></div>
+        </div></div></div></main>`;
+    });
+    await live.hook.pullActivity();
+    live.hook.observe(); await settle();
+    await replyFiber([], []);
+    await live.hook.flush();
+    const starts = emitted(live.sent, 'turn_start');
+    expect(starts).toHaveLength(1);
+    expect(starts[0]!.event.turnId).toBe(`g-input-${inputId}`);
+    expect(emitted(live.sent, 'assistant_message').map(row => row.event)).toContainEqual(expect.objectContaining({
+      turnId: `g-input-${inputId}`, providerMessageId: answer, text: '703 SMILE_NATIVE_OK', state: 'final'
+    }));
+    expect(emitted(live.sent, 'turn_end').map(row => row.event)).toContainEqual(expect.objectContaining({ turnId: `g-input-${inputId}`, outcome: 'completed' }));
+    live.hook.observe(); await settle(); await live.hook.flush();
+    expect(emitted(live.sent, 'turn_start')).toHaveLength(1);
+  });
+
   it('recognizes a submitted first user message after reusing an older conversation document', async () => {
     const chatA = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const chatB = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';

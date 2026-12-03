@@ -770,6 +770,56 @@ var CLF_DOM = (() => {
     }, []);
   }
 
+  /** Public response observation for the exact accepted native question. The
+   * shell's mounted exchange is the identity boundary, not a React component
+   * or a layout index. Only authored response bodies are read. This is a
+   * partial observation of the exchange, never a full membership snapshot. */
+  function nativeExchange(questionId) {
+    return safe(() => {
+      if (!questionId || !conversationId()) return null;
+      const exchanges = [...document.querySelectorAll(SHELL_TURN)].filter(node =>
+        !onKeptPage(node) && !node.closest(OWN_SURFACES));
+      const questions = exchanges.flatMap(node => [...node.querySelectorAll('[data-accepted-prompt-id]')]
+        .filter(slot => slot.closest(SHELL_TURN) === node));
+      const question = questions.at(-1);
+      if (!question || question.getAttribute('data-accepted-prompt-id') !== questionId ||
+          questions.filter(slot => slot.getAttribute('data-accepted-prompt-id') === questionId).length !== 1) return null;
+      const node = question.closest(SHELL_TURN);
+      // A later, not-yet-indexed exchange or a conflicting user slot cannot
+      // be silently skipped in favor of the previously accepted question.
+      if (exchanges.at(-1) !== node || messages().filter(message => message.role === 'user').at(-1)?.id !== questionId) return null;
+      const exchange = question.closest('[data-talvt-turn-state]');
+      if (!exchange || !node.contains(exchange) || exchange.querySelectorAll('[data-accepted-prompt-id]').length !== 1) return null;
+      const units = [...exchange.querySelectorAll('[data-chatgpt-assistant-response][data-chatgpt-search-unit-key$=":assistant"]')]
+        .filter(slot => slot.closest(SHELL_TURN) === node && slot.closest('[data-talvt-turn-state]') === exchange && !slot.closest(OWN_SURFACES));
+      const observedMessages = [], ids = new Set();
+      let endMessageId = null;
+      for (const slot of units) {
+        const listed = new Set((slot.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/).filter(Boolean));
+        const bodies = [...slot.querySelectorAll('[data-response-body]')];
+        if (listed.size !== 1 || bodies.length !== 1) return null;
+        const id = [...listed][0], body = bodies[0];
+        if (body.getAttribute('data-response-body') !== id || ids.has(id) || id.length > 200) return null;
+        const selections = [...body.querySelectorAll('[data-chatgpt-selection-message-id]')];
+        if (!selections.length || selections.some(el => el.getAttribute('data-chatgpt-selection-message-id') !== id)) return null;
+        const blocks = [...body.querySelectorAll('[data-markdown-text-style="assistant-message"], .markdown')]
+          .filter(block => !block.parentElement?.closest('[data-markdown-text-style="assistant-message"], .markdown') &&
+            !block.closest(`${OWN_SURFACES},[data-interrupted],${TOOL}`));
+        if (!blocks.length) return null;
+        const rawText = blocks.map(block => (block.innerText ?? block.textContent ?? '').trim()).filter(Boolean).join('\n\n');
+        if (!rawText || rawText.length > 256000) return null;
+        ids.add(id);
+        observedMessages.push({ messageId: id, rawMessageId: id, role: 'assistant', rawText, renderedHtml: '', stable: false, order: observedMessages.length });
+        if (slot.hasAttribute('data-final-response') && exchange.getAttribute('data-talvt-turn-state') === 'complete') {
+          if (endMessageId) return null;
+          endMessageId = id;
+        }
+      }
+      if (endMessageId && observedMessages.at(-1)?.messageId !== endMessageId) return null;
+      return { node, question: questionId, conversationId: conversationId(), messages: observedMessages, endMessageId };
+    }, null);
+  }
+
   /**
    * The messages of exactly one turn.
    *
@@ -4368,6 +4418,7 @@ var CLF_DOM = (() => {
     presentationTurns,
     messages,
     firstQuestionPending,
+    nativeExchange,
     messagesIn,
     sectionSignature,
     generating,

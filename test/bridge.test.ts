@@ -1886,6 +1886,27 @@ describe('observations', () => {
 // ---------------------------------------------------------------- activity
 
 describe('activity feed', () => {
+  it('projects an accepted native question until the recorder opens its response turn', async () => {
+    await pair();
+    const conversationId = 'd1111111-2222-4333-8444-555555555555';
+    const messageId = 'e1111111-2222-4333-8444-555555555555';
+    const inputId = randomUUID();
+    const opened = await request('POST', '/events', { body: { conversationId,
+      events: [{ kind: 'user_message', time: Date.now(), messageId, text: 'Calculate the result' }] } });
+    const sessionId = opened.body.sessionId as string;
+    const { upsertMessageEvent } = await import('../src/main/session/store.js');
+    await upsertMessageEvent(sessionId, { kind: 'user_message', source: 'app', time: Date.now(),
+      inputId, inputDelivery: 'confirmed', messageId, message: { text: 'Calculate the result', chars: 20, truncated: false } });
+    const activity = () => request('GET', `/activity?conversationId=${conversationId}&since=0`);
+    expect((await activity()).body.unopenedInput).toEqual({ inputId, messageId });
+    const turnId = `g-input-${inputId}`;
+    await request('POST', '/events', { body: { conversationId, events: [
+      { kind: 'turn_start', time: Date.now(), turnId },
+      { kind: 'assistant_message', time: Date.now(), turnId, messageId: 'native-final', providerMessageId: 'native-final', text: '703', state: 'final', final: true },
+      { kind: 'turn_end', time: Date.now(), turnId, outcome: 'completed' }
+    ] } });
+    expect((await activity()).body.unopenedInput).toBeNull();
+  });
   it('reopens a durable still-open chat after recorder memory is lost', async () => {
     await pair();
     const conversationId = '98989898-7777-6666-5555-444444444444';

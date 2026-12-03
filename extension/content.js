@@ -535,6 +535,7 @@
   let appActiveTurnId = null;
   /** The question of the app's newest turn once it has ended — see claimUnrecordedGeneration. */
   let appSettledQuestionId = null;
+  let unopenedInput = null;
   /**
    * When this document first saw ChatGPT generating a turn that nobody has recorded.
    *
@@ -2019,6 +2020,7 @@
   }
 
   function resetConversation() {
+    unopenedInput = null;
     pendingResumes.clear();
     resumedOrder = 0;
     streamGone = null;
@@ -2793,6 +2795,16 @@
         newUserMessage = { messageId: accepted.messageId, baseline: receipt.baseline };
       }
     }
+    // The recorder's accepted receipt can outlive the sending document. Its
+    // exact mounted question opens the missing lifecycle even if the response
+    // finished before this document observed generation. Never replay Send.
+    if (!generating && !appActiveTurnId && !commandAttempt && unopenedInput &&
+        unopenedInput.messageId !== openedUserMessageId &&
+        (!newUserMessage || newUserMessage.messageId === unopenedInput.messageId) &&
+        CLF_DOM.nativeExchange(unopenedInput.messageId)) {
+      newUserMessage = { messageId: unopenedInput.messageId, inputId: unopenedInput.inputId,
+        baseline: { sections: [], marks: [], finals: new Set() } };
+    }
     return newUserMessage;
   }
 
@@ -3182,7 +3194,7 @@
       stopRequestedAt = 0;
       stallReported = false;
       genCount++;
-      turnId = `g-${RUN_ID}-${epoch}-${genCount}`;
+      turnId = submission?.inputId ? `g-input-${submission.inputId}` : `g-${RUN_ID}-${epoch}-${genCount}`;
       unwitnessedGeneration = false;
       bindResumeGoalTurn(turnId);
       genNode = null;
@@ -4754,6 +4766,7 @@
     const requestedTurnId = !settled && generating ? turnId : null;
     const requestedLiveOwner = !settled ? currentGenerationOwner() : null;
     const requestedOwner = settled || requestedLiveOwner;
+    const requestedQuestion = openedUserMessageId;
     let answer = await askFiber();
     if (answer === null) {
       // One missed reply is not proof the helper is gone: a busy main thread can outlive this
@@ -4776,7 +4789,9 @@
           fiberTurns = new Map();
           fiberScanToken = null;
         }
-        return false;
+        // A missing optional typed reader must not erase a public exchange.
+        if (!requestedLiveOwner || !CLF_DOM.nativeExchange(requestedQuestion)?.messages.length) return false;
+        answer = { rows: new Map(), turns: [], scanToken: null };
       }
     }
     if (epoch !== askedEpoch || conversationId !== askedConversation) return false;
@@ -4809,6 +4824,37 @@
       // choosing the last match then borrows the previous response's final.
       const candidates = answer.turns.filter(turn => turn.turnId === ownedPageTurnId);
       if (candidates.length === 1) ownedPageTurn = candidates[0];
+    }
+    // Normalize the mounted exchange and optional typed data into the SAME
+    // descriptor before recorder ownership, deduplication and completion.
+    // Typed messages retain exact authored bytes; public prose is not a
+    // replacement for richer content already observed for that message.
+    const native = requestedLiveOwner && exactOwner && requestedTurnId === turnId &&
+      requestedQuestion === openedUserMessageId && generating && !presentationOnly
+      ? CLF_DOM.nativeExchange(requestedQuestion) : null;
+    if (native && native.conversationId === askedConversation && native.node === ownedPageNode?.node && native.messages.length) {
+      const conflicting = ownedPageTurn && (ownedPageTurn.conversationConflict ||
+        (ownedPageTurn.conversationId && ownedPageTurn.conversationId !== askedConversation) ||
+        (ownedPageTurn.question && ownedPageTurn.question !== native.question) ||
+        (ownedPageTurn.endMessageId && native.endMessageId && ownedPageTurn.endMessageId !== native.endMessageId));
+      if (!conflicting) {
+        const existing = ownedPageTurn?.messages || [];
+        const additions = native.messages.filter(message => !existing.some(typed =>
+          typed.rawMessageId === message.rawMessageId || typed.messageId === message.messageId));
+        if (ownedPageTurn) {
+          ownedPageTurn.messages = [...existing, ...additions];
+          if (additions.length) ownedPageTurn.messagesComplete = false;
+          ownedPageTurn.endMessageId ||= native.endMessageId;
+        } else {
+          // A public-only frame is incomplete membership evidence, not proof
+          // that absent tool, image or structured rows should be retracted.
+          const index = answer.turns.reduce((max, descriptor) => Math.max(max, descriptor.index), -1) + 1;
+          ownedPageTurn = { index, turnId: ownedPageTurnId, conversationId: native.conversationId,
+            question: native.question, messages: native.messages, endMessageId: native.endMessageId,
+            messagesComplete: false, calls: [], requests: [], sightings: [], activities: [], images: [] };
+          answer.turns.push(ownedPageTurn);
+        }
+      }
     }
     // A destination Resume has a second exact owner that is even more fundamental than this
     // document's local generation: the *durably accepted* continuation marker and the answer
@@ -4884,8 +4930,10 @@
       traceStage(call.requestId, 'tool', call.tool);
     }
     const helperReturned = fiberPresent !== true;
-    fiberPresent = true;
-    if (helperReturned) retryAfterHelperReturned();
+    if (answer.scanToken) {
+      fiberPresent = true;
+      if (helperReturned) retryAfterHelperReturned();
+    }
     fiberRows = answer.rows;
     fiberScanToken = answer.scanToken;
     const previousFiberTurns = [...fiberTurns.values()];
@@ -7614,6 +7662,8 @@
       // still restore it through this same feed, even after native completion.
       appActiveTurnId = typeof data.activeTurnId === 'string' && data.activeTurnId ? data.activeTurnId : null;
       appSettledQuestionId = typeof data.settledQuestionId === 'string' && data.settledQuestionId ? data.settledQuestionId : null;
+      unopenedInput = data.unopenedInput && typeof data.unopenedInput.inputId === 'string' &&
+        typeof data.unopenedInput.messageId === 'string' ? data.unopenedInput : null;
       if (!generating && pendingTools > 0 && appActiveTurnId === turnId && fiberSettled?.reason === 'thinking_failed') noteTurnProgress(turnId, 'tool-resumed');
       const recordedQuestionId = typeof data.recordedQuestionId === 'string' ? data.recordedQuestionId : null;
       if (resumedStoppedTurn && !generating && appActiveTurnId === turnId) resumeStoppedTurn(recordedQuestionId);

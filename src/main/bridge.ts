@@ -4552,6 +4552,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // Worker chats and user-blocked chats alike: neither may auto-compact — see goalBlockReason.
     const workerBlocked = goalFencedChat(id);
     const recordedQuestionId = live.activeTurnId && !sleptOverTurn ? summary?.timelineTurns?.[live.activeTurnId]?.questionId ?? null : null;
+    // Delivery is durable independently of the browser observing Stop or a
+    // turn_start. Return the exact accepted question if no turn owns it yet.
+    const acceptedQuestion = !superseded && !sleptOverTurn && !live.activeTurnId && summary?.conversationId === id
+      ? await readLatestUserMessage(live.sessionId) : undefined;
+    const unopenedInput = acceptedQuestion?.inputDelivery === 'confirmed' && acceptedQuestion.inputId &&
+      acceptedQuestion.messageId && !acceptedQuestion.messageId.startsWith('input:') &&
+      !Object.values(summary?.timelineTurns ?? {}).some(turn => turn.questionId === acceptedQuestion.messageId)
+      ? { inputId: acceptedQuestion.inputId, messageId: acceptedQuestion.messageId } : null;
     const requestedSince = Number.isFinite(since) ? Math.max(0, since) : 0;
     // A page reload begins at cursor zero. Never turn that into a full JSONL parse/response:
     // large audited sessions used to freeze the Electron main process here for tens of
@@ -4819,6 +4827,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // Boot adoption must not mint a replacement turn merely because liveness expired.
         recordedTurnId: sleptOverTurn ? null : live.activeTurnId ?? null,
         recordedQuestionId: recordedQuestionId,
+        unopenedInput,
         // The recorded question is its conversation's first (ChatGPT's own parent "root"). A chat's
         // first exchange can run without showing it, and this is what proves which question it is.
         ...(recordedQuestionId && await questionIsFirst(live.sessionId, recordedQuestionId, live.conversationId)
