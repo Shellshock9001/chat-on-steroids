@@ -1,14 +1,17 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-const browser = vi.hoisted(() => ({ connected: false, present: false, lastSeenAt: null as number | null }));
+const browser = vi.hoisted(() => ({ connected: false, present: false, lastSeenAt: null as number | null, family: 'chrome' }));
 const config = vi.hoisted(() => ({ ui: { chatBrowser: 'chrome' } }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => config }));
 const open = vi.hoisted(() => vi.fn(async (_url: string): Promise<string | null> => 'chrome'));
 const running = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => null));
-vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ({ ...browser }), browserWakeConnected: () => browser.connected, startBridge: async () => true }));
+vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ({ ...browser, selectedBrowser: {
+  family: config.ui.chatBrowser, present: browser.connected && browser.family === config.ui.chatBrowser,
+  lastSeenAt: browser.connected && browser.family === config.ui.chatBrowser ? browser.lastSeenAt ?? 1 : null
+} }), browserWakeConnected: () => browser.connected, startBridge: async () => true }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: open, isPreferredBrowserRunning: running }));
 vi.mock('../src/main/connection.js', () => ({ connect: vi.fn(), getStatus: vi.fn(), onStatusChange: vi.fn() }));
 import { resetBrowserStartupForTests, wakeBrowserUrl } from '../src/main/browser-startup.js';
-beforeEach(() => { resetBrowserStartupForTests(); config.ui.chatBrowser = 'chrome'; browser.connected = false; browser.present = false; browser.lastSeenAt = null; open.mockReset().mockResolvedValue('chrome'); running.mockReset().mockResolvedValue(false); });
+beforeEach(() => { resetBrowserStartupForTests(); config.ui.chatBrowser = 'chrome'; browser.family = 'chrome'; browser.connected = false; browser.present = false; browser.lastSeenAt = null; open.mockReset().mockResolvedValue('chrome'); running.mockReset().mockResolvedValue(false); });
 
 it('starts the newly selected family without reusing the old attempt or overriding a connected companion', async () => {
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=old');
@@ -17,9 +20,21 @@ it('starts the newly selected family without reusing the old attempt or overridi
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=repeat');
   expect(open).toHaveBeenCalledTimes(2);
   browser.connected = true;
+  running.mockResolvedValue(true);
   config.ui.chatBrowser = 'chrome';
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=connected');
   expect(open).toHaveBeenCalledTimes(2);
+});
+
+it('launches absent selected Edge even while Chrome is connected, without forwarding an input marker', async () => {
+  browser.connected = true; browser.family = 'chrome'; config.ui.chatBrowser = 'edge';
+  running.mockResolvedValue(false);
+  await wakeBrowserUrl('https://chatgpt.com/');
+  expect(open).toHaveBeenCalledOnce();
+  expect(open).toHaveBeenCalledWith('https://chatgpt.com/');
+  browser.family = 'edge'; running.mockResolvedValue(true);
+  await wakeBrowserUrl('https://chatgpt.com/');
+  expect(open).toHaveBeenCalledOnce();
 });
 
 it('discards absence evidence when the selected browser changes during its probe', async () => {
@@ -90,6 +105,7 @@ it('retries a rejected launch only after explicit retry and keeps successful ret
 });
 it('waits for real absence after the wake channel closes with recent HTTP presence', async () => {
   browser.present = true; browser.lastSeenAt = Date.now(); browser.connected = true;
+  running.mockResolvedValue(true);
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=discovery');
   expect(open).not.toHaveBeenCalled();
   running.mockResolvedValue(true);

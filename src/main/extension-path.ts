@@ -8,7 +8,7 @@
  * That extra hop matters on Linux AppImage: `process.resourcesPath` lives in a temporary
  * mount which disappears when the app exits, while Chrome remembers the exact folder used
  * for Load unpacked. The per-user copy keeps that path stable on every desktop OS and is
- * refreshed from the package on every launch/update.
+ * published from the package during setup or an accepted update handoff.
  */
 
 import { createHash } from 'node:crypto';
@@ -38,6 +38,7 @@ function extensionFingerprint(root: string): string {
     const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const relative = relativeDir ? path.posix.join(relativeDir, entry.name) : entry.name;
+      if (relative === MATERIALIZED_FINGERPRINT) continue;
       const absolute = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         hash.update(`d\0${relative}\0`);
@@ -209,7 +210,7 @@ function materializePackagedExtension(bundled: string, stable: string): string |
   // folder so Chrome and Finder do not lose a working extension merely because refresh is broken.
   if (!validExtension(bundled)) return validExtension(stable) ? stable : null;
   const fingerprint = extensionFingerprint(bundled);
-  if (validExtension(stable) && materializedFingerprint(stable) === fingerprint) return stable;
+  if (validExtension(stable) && materializedFingerprint(stable) === fingerprint && extensionFingerprint(stable) === fingerprint) return stable;
   rmSync(stage, { recursive: true, force: true });
 
   try {
@@ -227,7 +228,7 @@ function materializePackagedExtension(bundled: string, stable: string): string |
 
     if (hadPublishedDirectory) {
       syncTreeInPlace(stage, stable);
-      if (!validExtension(stable) || materializedFingerprint(stable) !== fingerprint)
+      if (!validExtension(stable) || materializedFingerprint(stable) !== fingerprint || extensionFingerprint(stable) !== fingerprint)
         throw new Error('Published extension did not match staged source');
       rmSync(stage, { recursive: true, force: true });
     } else {
@@ -267,6 +268,18 @@ function materializePackagedExtension(bundled: string, stable: string): string |
  */
 export function extensionDir(): string | null {
   if (app.isPackaged) {
+    const stable = path.join(app.getPath('userData'), 'extension');
+    try { recoverInterruptedMaterialization(stable, stable + '.new', stable + '.old'); }
+    catch { return validExtension(stable) ? stable : null; }
+    if (validExtension(stable)) return stable;
+    return publishExtension();
+  }
+  return shippedExtensionDir();
+}
+
+/** The existing transactional publisher, invoked for explicit setup or update. */
+export function publishExtension(): string | null {
+  if (app.isPackaged) {
     const bundled = path.join(process.resourcesPath, 'extension');
     const stable = path.join(app.getPath('userData'), 'extension');
     try {
@@ -300,7 +313,7 @@ export function extensionDir(): string | null {
  */
 function shippedExtensionDir(): string | null {
   const candidates = app.isPackaged
-    ? [() => path.join(process.resourcesPath, 'extension'), () => path.join(app.getPath('userData'), 'extension')]
+    ? [() => path.join(process.resourcesPath, 'extension')]
     : [() => path.join(app.getAppPath(), 'extension'), () => path.join(process.cwd(), 'extension')];
   for (const candidate of candidates) {
     try {
@@ -313,26 +326,19 @@ function shippedExtensionDir(): string | null {
   return null;
 }
 
-/**
- * The build stamp this app ships, as written by scripts/write-extension-stamp.mjs at packaging
- * time — the same file the extension's worker reports in `x-extension-build`, so the two are
- * comparable without either end hashing anything at runtime.
- *
- * Null in a development checkout that was never packaged: there is no stamp to compare, and the
- * comparisons that use this stay silent, exactly as they were before there was one. Read once
- * and remembered, because the file cannot change under a running app and this sits on the path
- * that greets every extension request.
- */
+/** Identity embedded in the actual worker, not the adjacent package digest. */
+function workerBuild(dir: string): string | null {
+  const source = readFileSync(path.join(dir, 'background.js'), 'utf8');
+  return /^const workerStampValue = '([0-9a-f]{12})';(?=\r?$)/m.exec(source)?.[1] ?? null;
+}
 let shippedStamp: string | null | undefined;
 export function shippedExtensionBuild(): string | null {
   if (shippedStamp !== undefined) return shippedStamp;
   shippedStamp = null;
   try {
     const dir = shippedExtensionDir();
-    if (dir) shippedStamp = readFileSync(path.join(dir, 'build-stamp.txt'), 'utf8').trim().slice(0, 12) || null;
-  } catch {
-    // No stamp, a damaged resource, or no Electron at all: the comparison simply says nothing.
-  }
+    if (dir) shippedStamp = workerBuild(dir);
+  } catch { /* No valid shipped release identity. */ }
   return shippedStamp;
 }
 
@@ -345,7 +351,7 @@ export function setShippedExtensionBuildForTest(stamp?: string | null): void {
 export function materializedExtensionBuild(): string | null {
   try {
     if (app?.isPackaged !== true) return null;
-    return readFileSync(path.join(app.getPath('userData'), 'extension', 'build-stamp.txt'), 'utf8').trim().slice(0, 12) || null;
+    return workerBuild(path.join(app.getPath('userData'), 'extension'));
   } catch {
     return null;
   }
@@ -377,6 +383,10 @@ export function extensionUpdateOffer(running: string | null): { build: string } 
 export function prepareExtensionUpdate(running: string | null): { build: string; ready: boolean } | null {
   const offer = extensionUpdateOffer(running);
   if (!offer) return null;
-  try { extensionDir(); } catch { /* reported as not ready below */ }
-  return { build: offer.build, ready: materializedExtensionBuild() === offer.build };
+  try {
+    const stable = publishExtension();
+    const bundled = shippedExtensionDir();
+    return { build: offer.build, ready: !!stable && !!bundled &&
+      materializedExtensionBuild() === offer.build && extensionFingerprint(stable) === extensionFingerprint(bundled) };
+  } catch { return { build: offer.build, ready: false }; }
 }

@@ -3,6 +3,8 @@ import { createReadStream, existsSync, readFileSync, writeFileSync } from 'node:
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { strFromU8, unzipSync } from 'fflate';
+import { RELEASES } from './firefox-update-manifest.mjs';
+import { verifyExtensionEntries } from './write-extension-stamp.mjs';
 
 /** The files release.yml publishes, in its SHA256SUMS.txt order. */
 export const RELEASE_FILES = [
@@ -55,6 +57,10 @@ export async function verifyReleaseAssets({ dir, tag }) {
     const entries = unzipSync(readFileSync(extension));
     const stamp = entries['build-stamp.txt'] ? strFromU8(entries['build-stamp.txt']).trim() : '';
     if (!stamp) problems.push(`${EXTENSION} is missing build-stamp.txt.`);
+    else {
+      try { verifyExtensionEntries(entries); }
+      catch (error) { problems.push(EXTENSION + ': ' + error.message + '.'); }
+    }
     const manifest = entries['manifest.json'] ? JSON.parse(strFromU8(entries['manifest.json'])) : null;
     const version = manifest?.version ?? null;
     if (version !== wanted) problems.push(`The extension in ${EXTENSION} is version ${version ?? 'unknown'}, not ${wanted}.`);
@@ -72,7 +78,7 @@ export async function verifyReleaseAssets({ dir, tag }) {
     let offered = [];
     try { offered = Object.values(JSON.parse(readFileSync(updates, 'utf8')).addons ?? {}).flatMap(addon => addon.updates ?? []); } catch { /* reported below */ }
     const hash = `sha256:${await sha256(firefox)}`;
-    if (!offered.some(update => update.version === (ours ? version : wanted) && update.update_hash === hash && String(update.update_link).endsWith(`/v${wanted}/${FIREFOX}`))) {
+    if (!offered.some(update => update.version === (ours ? version : wanted) && update.update_hash === hash && update.update_link === `${RELEASES}/download/v${wanted}/${FIREFOX}`)) {
       problems.push(`${FIREFOX_UPDATES} does not offer ${FIREFOX} of ${tag} with its checksum.`);
     }
   }

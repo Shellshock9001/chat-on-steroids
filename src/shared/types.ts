@@ -1,3 +1,4 @@
+import { RELEASE_ROOT } from './release-origin.js';
 import type { PhonePushSettings } from './phone-push.js';
 import type { ReasoningEffort, RecordingStorageLimitGiB } from './session.js';
 import type { PluginRefreshStatus } from './plugin-refresh.js';
@@ -713,6 +714,10 @@ export interface BridgeStatus {
   } | null;
   /** The CoS browser's own copy of the extension, connected right now. */
   cosExtension?: { present: boolean };
+  /** Selected family's recent actual maintenance, not mere pairing or an unrelated wake socket. */
+  selectedBrowser?: { family: ChatBrowser; present: boolean; acceptsOpenings: boolean; lastSeenAt: number | null;
+    signedIn: boolean | null; chatgptAccess: boolean | null;
+    build?: string | null; protocol?: number | null; releaseBuild?: string | null };
 }
 
 /**
@@ -847,7 +852,7 @@ export interface UpdateStatus {
 export type UpdateAllResult = 'restarting' | 'manual' | 'checking-connectors' | 'confirm';
 
 /** Where an installation that cannot update itself gets the new version by hand. */
-export const RELEASES_PAGE = 'https://github.com/totec448-spec/chat-on-steroids/releases/latest';
+export const RELEASES_PAGE = `${RELEASE_ROOT}/latest`;
 
 /**
  * Whether `candidate` is a later release than `current`, compared as three numbers.

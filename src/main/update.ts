@@ -50,7 +50,7 @@ import { logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
 import { isNewer, type UpdateStatus } from '../shared/types.js';
 
-const REPO = 'totec448-spec/chat-on-steroids';
+import { RELEASE_REPOSITORY as REPO, RELEASE_ROOT } from '../shared/release-origin.js';
 const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
 const CHECK_TIMEOUT_MS = 15_000;
@@ -132,8 +132,8 @@ export function manualDownloadName(
 
 /** Where "Get update" sends this installation: its exact file for `version`, else the page. */
 export function manualDownloadUrl(version: string | null, name: string | null = manualDownloadName()): string {
-  const page = `https://github.com/${REPO}/releases/latest`;
-  return version && /^\d+\.\d+\.\d+$/.test(version) && name ? `https://github.com/${REPO}/releases/download/v${version}/${name}` : page;
+  const page = `${RELEASE_ROOT}/latest`;
+  return version && /^\d+\.\d+\.\d+$/.test(version) && name ? `${RELEASE_ROOT}/download/v${version}/${name}` : page;
 }
 
 /** `v2.0.3` -> `2.0.3`, and anything that is not a release tag -> null. */
@@ -429,7 +429,7 @@ async function latestVersion(): Promise<string> {
  * landing on github.com counts.
  */
 async function latestVersionFromPage(): Promise<string> {
-  const response = await fetch(`https://github.com/${REPO}/releases/latest`, {
+  const response = await fetch(`${RELEASE_ROOT}/latest`, {
     method: 'HEAD',
     signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     redirect: 'follow',
@@ -438,7 +438,10 @@ async function latestVersionFromPage(): Promise<string> {
   if (!response.ok) throw new Error(`the release page answered ${response.status}`);
   let landed: URL | null = null;
   try { landed = new URL(response.url); } catch { landed = null; }
-  const tag = landed?.origin === 'https://github.com' ? /\/releases\/tag\/([^/]+)$/.exec(landed.pathname)?.[1] : undefined;
+  // The release page may redirect, but another repository is not this build's publisher.
+  const prefix = new URL(RELEASE_ROOT).pathname + '/tag/';
+  const tag = landed?.origin === 'https://github.com' && landed.pathname.toLowerCase().startsWith(prefix.toLowerCase())
+    ? landed.pathname.slice(prefix.length) : undefined;
   const version = releaseVersion(tag ? decodeURIComponent(tag) : undefined);
   if (!version) throw new Error('the release page named no usable version tag');
   return version;
@@ -465,7 +468,7 @@ async function releaseDigests(version: string): Promise<Map<string, string>> {
 
 /** The url of one release asset. Built here, never taken from a response body. */
 function assetUrl(version: string, name: string): string {
-  return `https://github.com/${REPO}/releases/download/v${encodeURIComponent(version)}/${name}`;
+  return `${RELEASE_ROOT}/download/v${encodeURIComponent(version)}/${name}`;
 }
 
 async function get(url: string, timeout: number | AbortSignal, headers: Record<string, string> = {}): Promise<Response> {

@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import { expect, it, vi } from 'vitest';
 
 const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
-const code = background.slice(background.indexOf('let extensionReloadPending = false;'), background.indexOf('async function maintainOnce() {'));
+const code = background.slice(background.indexOf('let extensionReloadPending = false;'), background.indexOf('async function collectBrowserStatus() {'));
 
 function worker(options: { running?: string; pings?: Array<object | null>; prepared?: object; attempt?: string; firefox?: boolean; openings?: Record<string, object>; clock?: { now: number } } = {}) {
   const store: Record<string, unknown> = options.attempt ? { extensionReloadAttempt: options.attempt } : {};
@@ -11,7 +11,7 @@ function worker(options: { running?: string; pings?: Array<object | null>; prepa
   const call = vi.fn(async () => ({ ok: true, data: options.prepared ?? { build: 'bbbbbbbbbbbb', ready: true } }));
   const pings = options.pings ?? [{ ok: true, busy: false }];
   const context = vm.createContext({
-    CHATGPT_TAB_URLS: ['https://chatgpt.com/*'], workerStampReady: Promise.resolve(), workerStampValue: options.running ?? 'aaaaaaaaaaaa', call,
+    CHATGPT_TAB_URLS: ['https://chatgpt.com/*'], workerStampValue: options.running ?? 'aaaaaaaaaaaa', call,
     ...(options.clock ? { Date: { now: () => options.clock!.now } } : {}),
     inputOpenings: options.openings ?? {},
     tabReply: async (id: number) => pings[id - 1] ?? null,

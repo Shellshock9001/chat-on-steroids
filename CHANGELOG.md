@@ -9,6 +9,19 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.59] — Smile integration distribution candidate
+
+This is the ShellShockHive fork's delivery and release-ownership revision, not an upstream Chat On Steroids release.
+
+- Native composer and Local Control API use the same authored input placement and claim path.
+- Ordinary requests retain their durable identity through browser outages and recoverable pre-Send preparation loss. Uncertain authorized sends are not replayed.
+- Observed disappearance of an authorized send's original tab ends its receipt wait without discarding late delivery evidence.
+- Native message identity follows the actual enclosing provider search wrapper; obsolete coding-persona injection is removed.
+- Companion delivery work is isolated by request or conversation rather than blocked by unrelated maintenance.
+- Desktop and companion release links use one package-owned publisher. The native installer and published artifact checksum verification remain authoritative.
+
+Windows x64 is the current qualification target. Installed-runtime acceptance and signed Firefox distribution are separate from source and package checks.
+
 ## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
 A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.

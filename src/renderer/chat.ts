@@ -9327,7 +9327,7 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
     };
     row.append(retry);
   }
-  if (['queued', 'browser'].includes(entry.state)) {
+  if (['queued', 'browser', 'tool'].includes(entry.state)) {
     const cancel = dockAction(() => t("Cancel delivery"), 'i-x', () => {});
     cancel.onclick = async () => {
       cancel.disabled = true;
@@ -9600,7 +9600,7 @@ async function refreshInputQueue(): Promise<void> {
       : entry.state === 'queued' ? (entry.mode === 'after-turn' ? t("After the next completed answer") : t("At Session finish or after a completed answer")) : t("Awaiting receipt")} · ${entry.text}`);
     label.dir = 'auto';
     card.append(icon(entry.recovery ? 'i-pulse' : 'i-clock'), label);
-    if (entry.state === 'queued') {
+    if (entry.state === 'queued' || entry.state === 'tool') {
       const retireCard = () => { card.remove(); taskList.hidden = taskList.childElementCount === 0; };
       const cancel = dockAction(() => entry.recovery ? t('Cancel automatic Continue') : t("Remove queued task"), 'i-trash', () => {});
       cancel.onclick = async () => {
@@ -9615,7 +9615,7 @@ async function refreshInputQueue(): Promise<void> {
           void refreshInputQueue();
         } else cancel.disabled = false;
       };
-      if (entry.recovery) { card.append(cancel); return card; }
+      if (entry.recovery || entry.state === 'tool') { card.append(cancel); return card; }
       // Like Codex's Steer: send a message that waits for the end of the turn into the turn now.
       if (entry.mode === 'after-turn' && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length) {
         const now = dockAction(() => t("Send now"), 'i-arrow-up', () => {});

@@ -5,12 +5,11 @@ import type { ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
-import { stopSessionTurn } from './bridge.js';
-import type { SessionControlsView } from './bridge.js';
+import { requestUserStop, setSessionGoalSettings } from './bridge.js';
 import { getConfig } from './config.js';
-import { projectInput, projectLive, RequestError } from './control-reads.js';
+import { projectInput, projectLive, projectAutomation, AUTOMATION_ROUTE, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
-import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
+import { deliveryProof, listInputs, sessionInputPolicy, inputArgs } from './session/input.js';
 import type { InputArgs, InputEntry } from './session/input.js';
 import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
@@ -48,6 +47,7 @@ const lowerUuid = z.string().uuid().refine((value) => value === value.toLowerCas
 const sendBody = z
   .object({
     id: lowerUuid,
+    ...inputArgs.pick({ automation: true, objective: true, loopAfterTurn: true }).shape,
     // Without a session the message starts a new chat (#1349), whose id is the message id.
     sessionId: z.string().regex(/^[0-9a-z-]{8,64}$/).optional(),
     // The project a new chat starts in. An existing chat keeps the one it has.
@@ -66,7 +66,7 @@ const sendBody = z
 const cancelBody = z.object({}).strict();
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
-const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
+const stopBody = z.object({ turnId: z.string().min(1).max(256), conversationId: z.string().min(1).max(256).optional() }).strict();
 
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
@@ -74,7 +74,7 @@ const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
   return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/stop$/.test(route);
+    /^\/v1\/sessions\/[^/]+\/(?:stop|automation)$/.test(route);
 }
 
 export interface ActionReply {
@@ -142,7 +142,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   if (existing) {
     // A new chat's first message is filed under its own id.
     if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) || existing.text !== text ||
-        existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort) {
+        existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort ||
+        existing.automation !== body.automation || existing.objective !== body.objective || existing.loopAfterTurn !== body.loopAfterTurn) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
     const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true };
@@ -174,7 +175,11 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     mode: 'auto',
     dueAt: Date.now(),
     ...selection,
-    authoredSource: 'text'
+    ...(body.automation === undefined ? {} : { automation: body.automation }),
+    ...(body.objective === undefined ? {} : { objective: body.objective }),
+    ...(body.loopAfterTurn === undefined ? {} : { loopAfterTurn: body.loopAfterTurn }),
+    authoredSource: 'text',
+    via: 'control-api'
   };
   // The switch can flip while the lookups above run; this is the last point before the outbox.
   if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
@@ -218,25 +223,24 @@ async function cancel(id: string, rawBody: unknown): Promise<ActionReply> {
     return { status: 200, body: already };
   }
   if (deliveryProof(row) !== 'pending') return notCancellable(row, 'Send was authorized; it may already be in ChatGPT');
-  // A new chat's first message owns a reserved local chat that cancelling deletes, and a pair of
-  // rows is cancelled together. Both are decisions for the person at the app.
-  if (row.opening) return notCancellable(row, 'a new chat is opening; cancel it in the app');
+  // An opening is just another pending input. The outbox retires its empty reservation
+  // only when withdrawal is provably pre-Send. A paired delivery cannot be split here.
   if (row.companionInputId || (await listInputs()).some((other) => other.companionInputId === row.id)) {
     return notCancellable(row, 'it is paired with another message; cancel it in the app');
   }
 
-  await cancelDesktopInput(id);
+  const withdrawn = await cancelDesktopInput(id, 'exact-pending');
   const after = await find(id);
   if (!after) throw new RequestError(409, 'not_cancellable', 'the message left the outbox while it was being cancelled');
-  if (after.state !== 'cancelled') return notCancellable(after);
+  if (after.state !== 'cancelled') return notCancellable(after, deliveryProof(after) === 'unconfirmed' ? 'Send was authorized; it may already be in ChatGPT' : undefined);
   const proof = deliveryProof(after);
   logInfo('control API: message ' + id + ' cancelled, ' + proof);
   if (proof !== 'not_sent') {
-    // Send was authorized between the check and the cancel. The row is withdrawn locally, but
-    // the message may be in ChatGPT, so it is not reported as cancelled.
+    // A concurrent local withdrawal may leave an ambiguous receipt. Never report
+    // that as a confirmed cancellation.
     return { status: 409, body: { error: 'delivery_unconfirmed', input: projectInput(after) } };
   }
-  const done: ControlApiCancelResult = { input: projectInput(after), cancelled: true };
+  const done: ControlApiCancelResult = { input: projectInput(after), cancelled: withdrawn };
   return { status: 200, body: done };
 }
 
@@ -247,19 +251,45 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
   await controllable(sessionId);
   if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no ChatGPT chat to stop');
   if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
-  let controls: SessionControlsView;
   try {
-    controls = await stopSessionTurn(sessionId, body.turnId, { from: 'the control API' });
+    const outcome = await requestUserStop(sessionId, body.turnId, body.conversationId ?? session.conversationId, 'the control API');
+    if (outcome.kind === 'ended') {
+      if (outcome.resumeGoesOn) throw new RequestError(409, 'conversation_changed', 'the continuation cannot be stopped by this request');
+      if (!outcome.ended) throw new RequestError(409, 'turn_not_running', 'the answer this turnId names is not running');
+      const reply: ControlApiStopResult = { providerStopRequested: false, automaticWorkEnded: true, live: null };
+      return { status: 200, body: reply };
+    }
+    logInfo('control API: stop requested for session ' + sessionId + ', turn ' + body.turnId);
+    const reply: ControlApiStopResult = { providerStopRequested: true, automaticWorkEnded: false, live: projectLive(outcome.controls) };
+    return { status: 202, body: reply };
   } catch (error) {
-    const message = error instanceof Error ? error.message : '';
-    if (message === 'active_turn_changed') throw new RequestError(409, 'turn_not_running', 'the answer this turnId names is not running');
-    if (message === 'conversation_superseded' || message === 'conversation_changed') throw new RequestError(409, 'no_chat', 'this session moved to another chat');
+    if (error instanceof Error && /^(conversation_superseded|conversation_changed|session_not_recorded)$/.test(error.message))
+      throw new RequestError(409, 'no_chat', 'this session moved to another chat');
     throw error;
   }
-  logInfo('control API: stop requested for session ' + sessionId + ', turn ' + body.turnId);
-  // Requested, not done: the browser presses Stop, and the recorded `turn_end` is the proof.
-  const reply: ControlApiStopResult = { live: projectLive(controls) };
-  return { status: 202, body: reply };
+}
+
+const automationBody = z.object({
+  conversationId: z.string().min(1).max(256),
+  ...inputArgs.pick({ objective: true, loopAfterTurn: true }).shape,
+  automation: z.enum(['off', 'goal', 'loop'])
+}).strict();
+
+async function automation(sessionId: string, rawBody: unknown): Promise<ActionReply> {
+  const body = parse(automationBody, rawBody);
+  const session = await readSession(sessionId);
+  if (!session) throw new RequestError(404, 'session_not_found');
+  await controllable(sessionId);
+  if (session.conversationId !== body.conversationId) throw new RequestError(409, 'conversation_changed');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  try {
+    const controls = await setSessionGoalSettings(sessionId, body.conversationId, body.automation, body.objective, body.loopAfterTurn);
+    return { status: 200, body: projectAutomation(controls) };
+  } catch (error) {
+    if (error instanceof Error && /^(conversation_changed|conversation_superseded|session_not_recorded|chat_blocked|worker_goal_disabled|goal_worker_chat)$/.test(error.message))
+      throw new RequestError(409, error.message);
+    throw error;
+  }
 }
 
 /** Undefined when the method and path are not an action. */
@@ -272,6 +302,8 @@ export async function serveAction(method: string, route: string, body: unknown):
   if (route === '/v1/inputs') return send(body);
   const match = CANCEL_ROUTE.exec(route);
   if (match) return cancel(match[1]!, body);
+  const automationMatch = AUTOMATION_ROUTE.exec(route);
+  if (automationMatch) return automation(automationMatch[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);
   if (stopMatch) return stop(stopMatch[1]!, body);
   return undefined;

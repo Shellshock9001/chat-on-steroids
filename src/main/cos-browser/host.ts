@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultAppearance, paletteTokens } from '../../shared/appearance.js';
 import { getConfig } from '../config.js';
-import { extensionDir } from '../extension-path.js';
+import { extensionDir, publishExtension } from '../extension-path.js';
 import { logInfo, logWarn } from '../logger.js';
 import { callChromeApi, type BrowserControl, type DebuggerTarget } from './chrome-api.js';
 import { ExtensionWorkerLink, type WorkerRegistry } from './extension-worker.js';
@@ -237,7 +237,7 @@ export class CosBrowser {
   }
 
   private async boot(): Promise<void> {
-    const dir = extensionDir();
+    const dir = publishExtension();
     if (!dir) throw new Error('The CoS browser needs the bundled extension folder, which is missing from this installation.');
     this.stopping = false;
     this.browserEpoch++;

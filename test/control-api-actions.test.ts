@@ -255,7 +255,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -724,6 +724,29 @@ describe('sending', () => {
   });
 });
 
+describe('durable control API browser pickup', () => {
+  it('keeps the same admitted input pending after an extended outage and allows exact cancellation', async () => {
+    const id = randomUUID();
+    const body = sendBody({ id });
+    const admitted = await post('/v1/inputs', body);
+    expect(admitted.status).toBe(202);
+    expect(admitted.body.input).toMatchObject({ id, state: 'queued', delivery: 'pending', deliveryFinal: false });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000);
+    try {
+      const receipt = await call('GET', '/v1/inputs/' + id);
+      expect(receipt.status).toBe(200);
+      expect(receipt.body.input).toMatchObject({ id, state: 'queued', delivery: 'pending', deliveryFinal: false });
+      const repeated = await post('/v1/inputs', body);
+      expect(repeated.status).toBe(200);
+      expect(repeated.body).toMatchObject({ replayed: true, input: { id, state: 'queued' } });
+      expect((await outbox()).filter(row => row.id === id)).toHaveLength(1);
+      const cancelled = await post('/v1/inputs/' + id + '/cancel');
+      expect(cancelled.status).toBe(200);
+      expect(cancelled.body).toMatchObject({ cancelled: true, input: { id, delivery: 'not_sent', deliveryFinal: true } });
+    } finally { clock.mockRestore(); }
+  });
+});
+
 describe('starting a new chat', () => {
   it('starts one when no session is named, through the same send path, and names it by the message id', async () => {
     const { getSession } = await import('../src/main/session/store.js');
@@ -741,6 +764,10 @@ describe('starting a new chat', () => {
     expect((await outbox()).filter((entry) => entry.id === id)).toMatchObject([{ sessionId: id, opening: true }]);
     // The composer's own path opens ChatGPT for it; nothing else sends.
     await vi.waitFor(() => expect(wake()).toHaveBeenCalledTimes(1));
+    const startupUrl = new URL(wake().mock.calls[0]![0]);
+    expect(startupUrl.searchParams.get('cos-input')).toBe(id);
+    expect(new URLSearchParams(startupUrl.hash.slice(1)).get('cos-input')).toBe(id);
+    expect((await outbox()).find(entry => entry.id === id)).toMatchObject({ via: 'control-api', opening: true });
 
     // The same request again names the chat that exists and starts no second one.
     const sends = vi.spyOn(startInput, 'sendDesktopInput');
@@ -875,40 +902,59 @@ describe('cancelling', () => {
     expect(sameChat.body.error).toBe('busy');
   });
 
-  it('reports a cancel that lost a race with Send authorization as unconfirmed, not as cancelled', async () => {
+  it('does not withdraw a message when Send authorization wins the exact cancellation race', async () => {
     const claimed = row({ state: 'browser', owner: 'page', conversationId: CHAT, offeredAt: Date.now(), requiresAuthorization: true });
     await seed([claimed]);
-    const cancels = vi.spyOn(startInput, 'cancelDesktopInput').mockImplementation(async (id) => {
+    const cancels = vi.spyOn(startInput, 'cancelDesktopInput').mockImplementation(async (id, scope) => {
       // The page authorizes Send just before the outbox's own cancel runs.
       await input.authorizeBrowserInput(id, 'page', CHAT);
-      return input.cancelInput(id);
+      return input.cancelInput(id, scope);
     });
     try {
       const reply = await post('/v1/inputs/' + claimed.id + '/cancel');
       expect(reply.status).toBe(409);
-      expect(reply.body.error).toBe('delivery_unconfirmed');
-      expect(reply.body.input).toMatchObject({ state: 'cancelled', delivery: 'unconfirmed' });
+      expect(reply.body.error).toBe('not_cancellable');
+      expect(reply.body.input).toMatchObject({ state: 'browser', delivery: 'unconfirmed' });
+      expect((await outbox()).find(entry=>entry.id===claimed.id)?.sendAuthorizedAt).toBeDefined();
     } finally {
       cancels.mockRestore();
     }
   });
 
+  it('withdraws a never-sent first message of a real new chat and retains its receipt', async () => {
+    const id = randomUUID();
+    const body = { id, text: 'Test-only first message' };
+    const accepted = await post('/v1/inputs', body);
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.input).toMatchObject({ id, sessionId: id, state: 'queued', delivery: 'pending' });
+    const { getSession } = await import('../src/main/session/store.js');
+    expect(await getSession(id)).not.toBeNull();
+    const cancelled = await post('/v1/inputs/' + id + '/cancel');
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body).toMatchObject({ cancelled: true, input: { id, state: 'cancelled', delivery: 'not_sent', deliveryFinal: true } });
+    expect(await getSession(id)).toBeNull();
+    expect(await getSession(chatSession)).not.toBeNull();
+    const readback = await call('GET', '/v1/inputs/' + id);
+    expect(readback.body.input).toMatchObject({ id, state: 'cancelled', delivery: 'not_sent', deliveryFinal: true });
+    const replay = await post('/v1/inputs', body);
+    expect(replay.status).toBe(200);
+    expect(replay.body.input).toMatchObject({ id, state: 'cancelled', delivery: 'not_sent' });
+    expect((await outbox()).filter(entry=>entry.id===id)).toHaveLength(1);
+  });
+
   it('leaves to the app whatever cancelling would do beyond the one message', async () => {
-    const reserved = randomUUID();
-    const opening = row({ id: reserved, sessionId: reserved, text: 'first message of a new chat', opening: true });
     const pairedSession = await makeSession('Paired', 'chat-paired');
     const first = row({ sessionId: pairedSession, text: 'one', conversationId: 'chat-paired' });
     const second = row({ sessionId: pairedSession, text: 'two', conversationId: 'chat-paired' });
     const workerSession = await makeSession('Worker', 'chat-worker-2', { kind: 'worker', fromSessionId: chatSession, agentId: 'worker-1', task: 't' });
     const workers = row({ sessionId: workerSession, text: 'for a worker', conversationId: 'chat-worker-2' });
-    await seed([opening, { ...first, companionInputId: (second as { id: string }).id }, { ...second, companionInputId: (first as { id: string }).id }, workers]);
+    await seed([{ ...first, companionInputId: (second as { id: string }).id }, { ...second, companionInputId: (first as { id: string }).id }, workers]);
     const cancels = vi.spyOn(startInput, 'cancelDesktopInput');
     try {
-      const refusals = await Promise.all([opening, first, second].map((entry) => post('/v1/inputs/' + (entry as { id: string }).id + '/cancel')));
-      expect(refusals.map((reply) => reply.status)).toEqual([409, 409, 409]);
-      expect(refusals.map((reply) => reply.body.error)).toEqual(['not_cancellable', 'not_cancellable', 'not_cancellable']);
-      expect(refusals[0]!.body.detail).toContain('new chat');
-      expect(refusals[1]!.body.detail).toContain('paired');
+      const refusals = await Promise.all([first, second].map((entry) => post('/v1/inputs/' + (entry as { id: string }).id + '/cancel')));
+      expect(refusals.map((reply) => reply.status)).toEqual([409, 409]);
+      expect(refusals.map((reply) => reply.body.error)).toEqual(['not_cancellable', 'not_cancellable']);
+      expect(refusals[0]!.body.detail).toContain('paired');
       const forWorker = await post('/v1/inputs/' + (workers as { id: string }).id + '/cancel');
       expect(forWorker.status).toBe(409);
       expect(forWorker.body.error).toBe('session_not_controllable');
@@ -918,14 +964,14 @@ describe('cancelling', () => {
     }
     const rows = await outbox();
     expect(rows.every((entry) => entry.state === 'queued')).toBe(true);
-    // The reserved chat of the opening message is still there.
+    // The unrelated existing chat remains intact.
     const { getSession } = await import('../src/main/session/store.js');
     expect(await getSession(chatSession)).not.toBeNull();
   });
 
   it('is not Stop: withdrawing a message asks for no stop and creates no stop command', async () => {
     const sent = await post('/v1/inputs', sendBody());
-    const stops = vi.spyOn(bridge, 'stopSessionTurn');
+    const stops = vi.spyOn(bridge, 'requestUserStop');
     const commands = bridge.pendingCommands().length;
     try {
       const cancelled = await post('/v1/inputs/' + sent.body.input.id + '/cancel');
@@ -983,8 +1029,7 @@ describe('what a message row proves', () => {
     expect(beforeReconcile.body.input).toMatchObject({ state: 'browser', delivery: 'unconfirmed' });
     await input.listInputs();
     const listed = await call('GET', '/v1/inputs');
-    expect(listed.body.inputs[0]).toMatchObject({ id: ambiguous.id, state: 'cancelled', delivery: 'unconfirmed' });
-    expect(listed.body.inputs[0].error).toContain('will not be resent');
+    expect(listed.body.inputs[0]).toMatchObject({ id: ambiguous.id, state: 'browser', delivery: 'unconfirmed', deliveryFinal: false });
 
     const sends = vi.spyOn(startInput, 'sendDesktopInput');
     try {
@@ -1132,6 +1177,36 @@ describe('choosing a model', () => {
   });
 });
 
+describe('Goal and Loop control', () => {
+  it('admits automation settings in the original outbox and refuses an altered replay', async () => {
+    const id = randomUUID();
+    const body = { ...sendBody(), id, automation: 'goal', objective: 'Verify the result', loopAfterTurn: true };
+    expect((await post('/v1/inputs', body)).status).toBe(202);
+    expect((await listInputs()).find(row => row.id === id)).toMatchObject({
+      automation: 'goal', objective: 'Verify the result', loopAfterTurn: true
+    });
+    expect((await post('/v1/inputs', body)).status).toBe(200);
+    expect((await post('/v1/inputs', { ...body, objective: 'Different objective' })).body.error).toBe('id_conflict');
+  });
+  it('reads and changes the actual conversation settings without exposing the objective', async () => {
+    const conversationId = 'chat-goal-' + randomUUID();
+    const id = await makeSession('Goal', conversationId);
+    const route = '/v1/sessions/' + id + '/automation';
+    expect((await call('GET', route)).status).toBe(200);
+    const objective = 'Private objective to verify';
+    const body = { conversationId, automation: 'goal', objective, loopAfterTurn: true };
+    const reply = await post(route, body);
+    expect(reply.status).toBe(200);
+    expect(reply.body).toMatchObject({ sessionId: id, conversationId, automation: 'goal', loopAfterTurn: true });
+    expect(reply.raw).not.toContain(objective);
+    expect((await bridge.sessionControlsFor(id)).objective).toBe(objective);
+    expect((await call('GET', route)).body.objectiveDigest).toBe(reply.body.objectiveDigest);
+    expect((await post(route, { ...body, conversationId: 'other' })).status).toBe(409);
+    expect((await post(route, { conversationId, automation: 'off' })).body.automation).toBe('off');
+    expect((await bridge.sessionControlsFor(id)).objective).toBe(objective);
+  });
+});
+
 describe('stopping an answer', () => {
   const controls = (over: Partial<SessionControlsView> = {}): SessionControlsView => ({
     sessionId: chatSession, conversationId: CHAT, plan: null, automation: 'off', objective: '',
@@ -1139,12 +1214,12 @@ describe('stopping an answer', () => {
   });
 
   it("asks the app's own Stop to end exactly the named answer, and reports it as requested", async () => {
-    const stops = vi.spyOn(bridge, 'stopSessionTurn').mockResolvedValue(controls({ stopPending: true }));
+    const stops = vi.spyOn(bridge, 'requestUserStop').mockResolvedValue({ kind: 'requested', controls: controls({ stopPending: true }) });
     try {
       const reply = await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' });
       expect(reply.status).toBe(202);
       // #1882: the log names the control API as the Stop's sender.
-      expect(stops).toHaveBeenCalledWith(chatSession, 'turn-1', { from: 'the control API' });
+      expect(stops).toHaveBeenCalledWith(chatSession, 'turn-1', CHAT, 'the control API');
       expect(reply.body.live).toMatchObject({ activeTurnId: 'turn-1', stopPending: true });
     } finally {
       stops.mockRestore();
@@ -1159,8 +1234,22 @@ describe('stopping an answer', () => {
     expect(reply.body.error).toBe('turn_not_running');
   });
 
+  it('ends native automatic work when the named answer is already over and preserves the objective', async () => {
+    const conversationId = 'stop-goal-' + randomUUID();
+    const id = await makeSession('Stop Goal', conversationId);
+    await bridge.setSessionGoalSettings(id, conversationId, 'loop', 'Verify completion');
+    const route = '/v1/sessions/' + id + '/stop';
+    expect((await post(route, { turnId: 'finished', conversationId: 'stale' })).status).toBe(409);
+    expect((await bridge.sessionControlsFor(id)).automation).toBe('loop');
+    const ended = await post(route, { turnId: 'finished', conversationId });
+    expect(ended.status).toBe(200);
+    expect(ended.body).toMatchObject({ providerStopRequested: false, automaticWorkEnded: true });
+    expect((await bridge.sessionControlsFor(id)).automation).toBe('off');
+    expect((await bridge.sessionControlsFor(id)).objective).toBe('Verify completion');
+  });
+
   it('refuses a bad body, an unknown chat, a chat without ChatGPT and a worker chat before stopping anything', async () => {
-    const stops = vi.spyOn(bridge, 'stopSessionTurn');
+    const stops = vi.spyOn(bridge, 'requestUserStop');
     try {
       expect((await post('/v1/sessions/' + chatSession + '/stop', {})).body.error).toBe('invalid_body');
       expect((await post('/v1/sessions/' + chatSession + '/stop', { turnId: 't', now: true })).body.detail).toBe('unknown field');

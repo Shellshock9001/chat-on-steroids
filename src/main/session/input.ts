@@ -19,7 +19,6 @@ import type { SessionEvent } from '../../shared/session.js';
 import { assignSessionProject, getProject, getSessionProject, localProjectPath, projectWorkspace } from '../projects.js';
 import { isChatBlocked } from './blocked-chats.js';
 import { wakeBrowserWork } from '../browser-wake.js';
-import os from 'node:os';
 import { logInfo, logWarn } from '../logger.js';
 import { noteChatOrigin } from './recorder.js';
 import { seedBranchHistory } from './branch-history.js';
@@ -81,8 +80,8 @@ export const inputArgs = z.object({
   edit: z.object({ messageId: z.string().regex(NATIVE_ID) }).strict().optional(),
   /** Scheduled runs (#1826): this message is a run of the chat's schedule, due at `dueAt`; `late` when it went out after a missed time. */
   scheduled: z.object({ scheduleId: z.string().uuid(), dueAt: z.number().int().nonnegative(), late: z.boolean() }).strict().optional(),
-  /** Sent by the person from somewhere else: a reply to a Telegram notification (Haz on #1990). Main sets it, never the window. */
-  via: z.literal('telegram').optional()
+  /** Main-owned request origin; never supplied by the renderer. */
+  via: z.enum(['telegram', 'control-api']).optional()
 });
 export type InputArgs = z.infer<typeof inputArgs>;
 const entrySchema = inputArgs.extend({
@@ -92,6 +91,8 @@ const entrySchema = inputArgs.extend({
   editFramed: z.literal(true).optional(),
   /** This exact outbox row owns the first native send of its reserved local session. */
   opening: z.literal(true).optional(),
+  /** The paired browser instance elected to deliver this exact input. */
+  deliveryBrowser: z.string().regex(/^[a-z0-9]{16,64}$/).optional(),
   /** An explicit retry can keep its unbound local chat instead of reserving another. */
   requestedSessionId: inputArgs.shape.sessionId.optional(),
   /** Frozen automatic routing decision. Empty means routing ran and deliberately chose none. */
@@ -105,16 +106,6 @@ const entrySchema = inputArgs.extend({
   /** Shared unfinished-response fallback belongs to this question in every mode. */
   /** An automatic Continue the app sent on as an ordinary message (`continueAsOrdinaryMessage`). */
   continuedFrom: z.literal('recovery').optional(),
-  /**
-   * A new chat's tab vanished before anything reached it, and a fresh one was opened this often (max 2).
-   * A damaged count reads as used up: it must never make the outbox unreadable, nor grant more tabs.
-   */
-  openingReopens: z.number().int().min(1).max(2).optional().catch(2),
-  /**
-   * The lost tab the last fresh one was granted for, as `<browser>:<tab>` (tab ids are per browser
-   * session): a repeat report of it gets the same grant.
-   */
-  openingReopenedTab: z.string().min(1).max(220).optional().catch(undefined),
   /** The question that Continue continues, still checked until it is sent (CodeRabbit on #1960). */
   continuesQuestionId: z.string().max(200).optional(),
   recovery: z.object({ questionId: z.string(), episode: z.string().max(200).optional(), pro: z.boolean(), busyUntil: z.number(), phase: z.enum(['ready', 'stopping', 'reloading', 'resumed']), reloadOwner: z.string().optional(),
@@ -142,20 +133,18 @@ const entrySchema = inputArgs.extend({
   toolTurnId: z.string().min(1).max(256).optional(),
   sendAuthorizedAt: z.number().optional(),
   requiresAuthorization: z.boolean().optional(),
-  /** A browser pickup timeout is safely replayable only before Send authorization. */
+  /** Historical pre-claim expiry metadata; retained for reading old terminal receipts. */
   pickupFailedAt: z.number().optional(),
-  /** One automatic retry is permitted for an exact, never-authorized browser pickup. */
+  /** Historical retry count; terminal pickup failures are never revived. */
   pickupRetryCount: z.number().int().nonnegative().optional(),
   /** Times a Send the page proved untaken (its exact text still in the composer) was requeued. */
   notTakenRetries: z.number().int().nonnegative().optional(),
-  /** Cumulative eligible browser-pickup time for a scheduled row; held time is excluded. */
-  scheduledPickupMs: z.number().int().min(0).max(60_000).optional(),
-  /** Start of the current continuously eligible scheduled browser-pickup window. */
-  scheduledPickupSince: z.number().int().nonnegative().optional(),
   /** Browser reload budget for this exact queued input; survives app restart. */
   pickupRecovery: z.object({ attempts: z.number().int().min(0).max(BROWSER_PICKUP_ATTEMPT_LIMIT),
     nextAt: z.number().int().positive().optional(), stoppedAt: z.number().int().positive().optional() }).optional(),
   cancelledByUser: z.literal(true).optional(),
+  /** Explicit local retirement of a handed-out tool result. Its delivery remains uncertain. */
+  retiredToolHandoff: z.literal(true).optional(),
   error: z.string().max(200).optional(),
   owner: z.string().nullable(),
   createdAt: z.number(),
@@ -241,8 +230,6 @@ const STATE = 'session-input';
 const TOOL_INPUT_TEXT_BYTES = 128000;
 /** A confirmed send receipt lands in seconds. This only bounds one that is never reported. */
 const UNCERTAIN_SEND_MS = 15 * 60_000;
-const UNCLAIMED_PICKUP_RETRY_MIN_MS = 2 * 60_000;
-const UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS = 30 * 60_000;
 /**
  * The same bound for the sends the one above leaves in custody: an automatic Continue, a new
  * chat's first message and a combined delivery. Their own paths normally settle them in seconds
@@ -281,6 +268,8 @@ export interface ToolInputBatch {
 export interface InputActivity { possible: boolean; exact: boolean; model?: 'pro' | 'other' | 'unknown'; turnId?: string }
 type InputDeliveryHooks = {
   recoveryAllowed?: (sessionId: string, conversationId: string) => boolean;
+  /** Positive retirement evidence from the worker broker, not session closure or inactivity. */
+  workerRetired?: (conversationId: string) => boolean;
   /** Whether running calls still hold this chat's automatic Continue; without it, any call does. */
   callsHoldRecovery?: (conversationId: string) => boolean;
   activity?: (session: SessionSummary) => InputActivity;
@@ -292,8 +281,6 @@ type InputDeliveryHooks = {
   prepareText?: (entry: Readonly<InputEntry>, limits: PromptLimits, authored: string) => string | Promise<string>;
   applyAutomation: (conversationId: string, automation: NonNullable<InputArgs['automation']>, phase: 'before-send' | 'after-send', objective?: string, loopAfterTurn?: boolean) => Promise<void>;
   changed: () => void;
-  /** What the browser side looked like, for the log line of a message no browser picked up (#1878). */
-  pickupContext?: () => string;
 };
 let deliveryHooks: InputDeliveryHooks | null = null;
 /** Installed once by IPC before bridge/MCP startup; avoids a Goal/input import cycle. */
@@ -443,7 +430,7 @@ let chain: Promise<unknown> = Promise.resolve();
 const offered = new Map<string, number>();
 const terminal = (row: InputEntry): boolean => ['sent', 'cancelled', 'failed'].includes(row.state);
 /** Native Send was never authorized: the row was not claimed, or its claim still awaited authorization. */
-const neverAuthorized = (row: InputEntry): boolean => row.sendAuthorizedAt === undefined &&
+const neverAuthorized = (row: InputEntry): boolean => !row.retiredToolHandoff && row.sendAuthorizedAt === undefined &&
   (row.offeredAt === undefined || row.requiresAuthorization === true);
 
 export type DeliveryProof = 'sent' | 'not_sent' | 'unconfirmed' | 'pending';
@@ -467,6 +454,26 @@ export function deliveryProof(row: Readonly<InputEntry>): DeliveryProof {
   if (terminal(row)) return neverAuthorized(row) ? 'not_sent' : 'unconfirmed';
   return row.state === 'queued' || (row.state === 'browser' && neverAuthorized(row)) ? 'pending' : 'unconfirmed';
 }
+// Authored and scheduled delivery is durable. Generated helper/recovery and
+// branch lifetimes retain their independent purpose-specific rules.
+const durableDelivery = (row: InputEntry): boolean => !row.purpose && !row.lifetime && !row.recovery && !row.branch;
+const reversibleClaim = (row: InputEntry): boolean => durableDelivery(row) &&
+  row.state === 'browser' && row.requiresAuthorization === true &&
+  row.sendAuthorizedAt === undefined && row.deliveredAt === undefined;
+// A direct instruction whose exact preparation document was lost must wait
+// for the running answer instead of being inserted into an unrelated turn.
+// Retain the original authored mode and frozen delivery bytes for replay.
+function deferLostDirectClaim(row: InputEntry): InputEntry {
+  const { directTurn, completedTurnId: _completed, ...rest } = row;
+  return { ...rest, requestedMode: row.requestedMode ?? row.mode, mode: 'after-turn',
+    state: 'queued', owner: null, offeredAt: undefined, requiresAuthorization: undefined,
+    ...(directTurn && row.conversationId ? { queuedTurn: { conversationId: row.conversationId, turnId: directTurn.id } } : {}),
+    error: 'Kept for after the running answer: the preparation document was lost or its turn changed.' };
+}
+/** Placement and explicitly fenced preparation are reversible, never an authorized Send. */
+const replaceablePlacement = (row: InputEntry): boolean => reversibleClaim(row) ||
+  (row.state === 'queued' && row.owner === null && row.offeredAt === undefined &&
+   row.sendAuthorizedAt === undefined && row.deliveredAt === undefined);
 const preparable = (row: InputEntry): boolean => row.state === 'queued' ||
   (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined);
 /** A schedule is appended behind authored work and may not jump its delivery custody. */
@@ -562,9 +569,6 @@ async function load(): Promise<InputEntry[]> {
   if (!parsed.success) throw new Error('The message outbox could not be read safely');
   let scheduledRoutingChanged = false, scheduledRepaired = 0;
   const routed = parsed.data.map((row): InputEntry => {
-    // A live eligibility window cannot include time while the app was closed.
-    // Keep only checkpointed eligible milliseconds across restart.
-    if (row.scheduled && row.scheduledPickupSince !== undefined) row = { ...row, scheduledPickupSince: undefined };
     if (!row.scheduled) return row;
     const activeTurnRoute = !!row.directTurn || row.transportIntent === 'tool' || row.delivery === 'tool' ||
       row.attachmentDelivery === 'tool' || row.toolTurnId !== undefined;
@@ -684,48 +688,33 @@ async function retireRemovedSessionReceipts(current: InputEntry[], pendingOnly =
   await commit(next);
   return next;
 }
-/** When a page last held this message, counted only while the message still goes to that page's chat. */
-async function heldUntil(row: InputEntry): Promise<number> {
-  const hold = row.pageHold;
-  if (!hold) return 0;
-  if (hold.conversationId === undefined) return hold.at;
-  const goesTo = await target(row).catch(() => undefined);
-  return goesTo !== undefined && (goesTo ?? null) === hold.conversationId ? hold.at : 0;
-}
-
-/** Mirrors every main-process gate before counting a scheduled browser pickup second. */
-async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
-  if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
-  try {
-    if (row.sessionId && hasPendingUserInput(current, row.sessionId)) return false;
-    if (queuedFollowup(row) && !await completedStageBoundary(row, current)) return false;
-    if (!await browserInputAllowed(row)) return false;
-    const conversationId = await target(row);
-    if (conversationId && !readyForWake(conversationId)) return false;
-    const chatgptProject = !conversationId && row.projectId && row.purpose !== 'decision' && !row.lifetime && !row.branch
-      ? (await getProject(row.projectId))?.chatgpt : undefined;
-    if (chatgptProject && chatgptProject.state !== 'linked') return false;
-    // This is the same last admission gate used by pendingBrowserInputs. A refusal
-    // pauses the pickup clock; an admitted slot belongs to this exact outbox row.
-    if (slotGated(row) && automaticSendRefusal(`input:${row.id}`, conversationId)) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
-  // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
-  // same queue order as pendingBrowserInputs before calculating their eligible time.
+  // An unclaimed row is an accepted, still-pending request. Time alone supplies
+  // no terminal delivery evidence. The offer/claim path owns eligibility and
+  // only explicit cancellation or an actual invalidation ends an unsent row.
   const releasedScheduledClaims: string[] = [];
-  const scheduledEligibility = new Map<string, boolean>();
-  for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
-    scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
-  const next = await Promise.all(current.map(async (storedRow): Promise<InputEntry> => {
-    let row = storedRow;
+  const next = await Promise.all(current.map(async (row): Promise<InputEntry> => {
     if (companionOf(current, row)) return row;
-    if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
-      row = { ...row, scheduledPickupSince: undefined };
+    // A permanently retired worker has no remaining execution owner. A closed
+    // session or a missing worker lookup is not this evidence: parked workers
+    // and ordinary chats may resume. Use the existing outbox serialization.
+    if (row.purpose !== 'decision' && row.sessionId && row.conversationId &&
+        (row.state === 'queued' || row.state === 'tool' ||
+          (row.state === 'browser' && neverAuthorized(row))) &&
+        deliveryHooks?.workerRetired?.(row.conversationId)) {
+      const session = await getSession(row.sessionId);
+      if (session?.origin?.kind === 'worker' && session.conversationId === row.conversationId) {
+        if (row.state === 'tool') {
+          const settled = await settleToolInputFromFinal(row);
+          if (settled !== row) return settled;
+          return { ...row, state: 'cancelled', retiredToolHandoff: true,
+            error: 'Worker permanently retired. Prior tool delivery is unconfirmed.' };
+        }
+        return { ...row, state: 'cancelled', error: neverAuthorized(row)
+          ? 'Worker permanently retired before delivery.'
+          : 'Worker permanently retired; prior delivery is unconfirmed.' };
+      }
+    }
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
         row.sessionId && row.conversationId && row.silenceBoundary?.conversationId === row.conversationId &&
         !row.companionInputId) {
@@ -760,47 +749,26 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       if (targetEnded || newerTurn || newerBoundary || ownerChanged) return { ...row, state: 'failed',
         error: 'Not injected: the selected turn ended before an eligible tool call.' };
     }
-    if (row.state === 'tool') return settleToolInputFromFinal(row);
-    if (row.state === 'queued' && row.scheduled) {
-      const now = Date.now();
-      const eligible = scheduledEligibility.get(row.id) === true;
-      const since = row.scheduledPickupSince;
-      const interval = since === undefined ? 0 : Math.max(0, now - since);
-      const eligibleMs = (row.scheduledPickupMs ?? 0) + (eligible ? interval : 0);
-      if (eligible && eligibleMs >= 60_000) return { ...row, state: 'failed', pickupFailedAt: now,
-        scheduledPickupMs: undefined, scheduledPickupSince: undefined,
-        error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
-      if (!eligible) {
-        // A hold may have started between polls. Discard the uncheckpointed interval
-        // rather than count any time that might have belonged to the hold.
-        return since === undefined ? row : { ...row, scheduledPickupSince: undefined };
+    if (row.state === 'tool' || (row.retiredToolHandoff && row.deliveredAt === undefined)) return settleToolInputFromFinal(row);
+    // Ordinary delivery never expires because a browser was slow. A newer
+    // observed turn can invalidate an unsent direct preparation; preserve it
+    // for the next idle boundary, rather than delivering into the wrong turn.
+    if (reversibleClaim(row) && row.directTurn && manualInput(row) && !row.companionInputId && row.sessionId) {
+      const session = await getSession(row.sessionId);
+      if (session?.conversationId === row.conversationId) {
+        const [boundary] = await readRecentEvents(row.sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
+        const observedTurn = session.activeTurnId ?? boundary?.turnId;
+        if (observedTurn && observedTurn !== row.directTurn.id) return deferLostDirectClaim(row);
       }
-      // Only pendingBrowserInputs starts this clock after it actually advertises the row.
-      if (since === undefined) return row;
-      // Checkpoint eligible time in bounded chunks so restarts retain progress while
-      // a newly observed hold can never make the held interval count toward the minute.
-      if (interval >= 5_000) return { ...row, scheduledPickupMs: eligibleMs, scheduledPickupSince: now };
     }
-    // Only an ordinary browser attempt has an unclaimed startup deadline. Tool
-    // intent survives a later terminal observation/restart; legacy bound-chat
-    // rows are ambiguous and cannot safely be reclassified from today's activity.
-    // A message the app itself holds ("Message queued. Finish Setup to send: …", or after a failed
-    // browser start) was never offered to a browser. It stays queued with its reason and Retry;
-    // failing it here lost it and blamed the browser instead.
-    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.finishOwner && !row.silenceBoundary &&
-        (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
-        !row.error?.startsWith('Message queued. ') &&
-        // Time the person's send check held it is not the browser's: its minute starts when the hold ends (#1794).
-        // Nor is time a page held it until its own turn ended: that page has it (2026-11-03).
-        // Nor time "Chats working at once" held it back: the app never offered it then (#1694, CodeRabbit on #2051).
-        Date.now() - Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
-      return { ...row, state: 'failed', pickupFailedAt: Date.now(), error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
-    // Preparation can expire before Send. Once authorized, this exact claim owns
-    // the uncertain outcome until receipt or explicit cancellation, regardless of
-    // how long ChatGPT takes to assign its durable conversation identity.
+    // Generated recovery/helper policies are separate from ordinary delivery.
+    // A legacy scheduled claim with an invalid route is released on that fact.
     const companion = current.find(other => other.id === row.companionInputId);
+    const invalidScheduledRoute = !!row.scheduled && (!!row.directTurn || row.transportIntent === 'tool' ||
+      row.delivery === 'tool' || row.attachmentDelivery === 'tool' || row.toolTurnId !== undefined);
     if (row.state === 'browser' && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true &&
-        Date.now() - (row.offeredAt ?? row.createdAt) >= (row.attachments?.length || companion?.attachments?.length ? 720_000 : row.images?.length || companion?.images?.length ? 120_000 : 60_000)) {
+        (invalidScheduledRoute || (!durableDelivery(row) &&
+          Date.now() - (row.offeredAt ?? row.createdAt) >= (row.attachments?.length || companion?.attachments?.length ? 720_000 : row.images?.length || companion?.images?.length ? 120_000 : 60_000)))) {
       // A never-authorized Continue still owes delivery. Retain its ticket and
       // pickup budget, but never replay a possibly consumed Stop after losing a page.
       if (row.recovery) return releaseRecoveryClaim(row);
@@ -821,32 +789,19 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
           ...(afterTurn && turnId && boundaryConversation ? { queuedTurn: { conversationId: boundaryConversation, turnId } } : {}),
           transportIntent: 'browser', state: 'queued', owner: null, offeredAt: undefined,
           requiresAuthorization: undefined, completedTurnId: undefined,
-          deliveryText: undefined, error: undefined, scheduledPickupMs: undefined, scheduledPickupSince: undefined };
-      }
-      // A message the user sent into the running answer that the page could not take (its answer
-      // broke and was reloaded, 2026-10-14) was never sent: keep it for after that turn rather than
-      // cancelling what the person typed.
-      if (row.directTurn && manualInput(row) && !row.opening && !row.companionInputId) {
-        const { directTurn: _turn, owner: _owner, offeredAt: _offered, requiresAuthorization: _authorization, ...rest } = row;
-        return { ...rest, state: 'queued', mode: 'after-turn', owner: null,
-          error: 'Kept for after the running answer: ChatGPT could not take it into the answer.' };
+          deliveryText: undefined, error: undefined };
       }
       return { ...row, state: 'cancelled', error: row.requiresAuthorization && row.sendAuthorizedAt === undefined
         ? 'Not sent: browser preparation timed out. This attempt was cancelled.'
         : UNCONFIRMED_SEND };
     }
-    // An authorized claim that never reports its outcome is already unsendable: a
-    // browser row past authorization is not preparable, so no path re-offers or
-    // replays it. Left in place it still owns its whole session, so every later
-    // message waits behind an outcome nobody will ever publish. Retire it visibly
-    // after a bounded wait; a late receipt still records the delivery. Automatic
-    // Continue and a combined delivery keep their existing custody. A new chat's
-    // first send is retired the same way: held for hours it was invisible and kept
-    // every automatic extension update waiting (2.1.41 release round).
+    // Authorized ordinary delivery remains uncertain until an exact receipt,
+    // an explicit page outcome, or an explicit local cancellation. The
+    // separate generated recovery/helper policies retain their own lifetimes.
     if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && !row.recovery &&
-        !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS)
+        !durableDelivery(row) && !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS)
       return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
-    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && Date.now() - row.sendAuthorizedAt >= ABANDONED_SEND_MS)
+    if (row.state === 'browser' && !durableDelivery(row) && row.sendAuthorizedAt !== undefined && Date.now() - row.sendAuthorizedAt >= ABANDONED_SEND_MS)
       return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
     return row;
   }));
@@ -855,60 +810,14 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     if (root && root.state !== next[i]!.state) next[i] = { ...next[i]!, state: root.state, error: root.error };
   }
   if (next.some((row, index) => row !== current[index])) {
-    const notify = next.some((row, index) => {
-      const previous = current[index]!;
-      const { scheduledPickupMs: _nextMs, scheduledPickupSince: _nextSince, ...nextVisible } = row;
-      const { scheduledPickupMs: _previousMs, scheduledPickupSince: _previousSince, ...previousVisible } = previous;
-      return JSON.stringify(nextVisible) !== JSON.stringify(previousVisible);
-    });
-    await commit(next, { notify });
+    await commit(next);
     // After the write: a failed save leaves the claim where it was, and the log must not say it was released.
-    for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
-    for (const [index, row] of next.entries()) if (row.pickupFailedAt !== undefined && current[index]?.pickupFailedAt === undefined) {
-      const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
-      let context = '';
-      try { context = deliveryHooks?.pickupContext?.() ?? ''; } catch { /* the line still says what happened */ }
-      logWarn(`input ${row.id}: not sent, no browser picked it up within 60 s (${context ? `${context}; ` : ''}${gb(os.freemem())} GB of ${gb(os.totalmem())} GB memory free)`);
-    }
+    for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its legacy browser route is invalid; it queues again`);
     for (const [index, row] of next.entries()) if (row.recovery && row.state === 'cancelled' &&
       current[index]?.state !== 'cancelled')
       logInfo(`input ${row.id}: ${row.error ?? 'Automatic Continue wait retired after its session left the chat.'} conversation=${row.conversationId} turn=${row.silenceBoundary?.turnId}`);
   }
   return entries!;
-}
-/** Requeue the same durable row once when the browser never claimed it. */
-export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
-  return serial(async () => {
-    const current = await load();
-    const row = current.find(entry => entry.id === id);
-    const now = Date.now();
-    if (!row || row.state !== 'failed' || row.error !== 'Not sent: the browser did not pick up this message within 60 seconds.' ||
-        !Number.isFinite(row.pickupFailedAt) || (row.pickupRetryCount !== undefined && row.pickupRetryCount !== 0) ||
-        now - row.pickupFailedAt! < UNCLAIMED_PICKUP_RETRY_MIN_MS || now - row.pickupFailedAt! > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS ||
-        now < row.createdAt || now - row.createdAt > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS || row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
-        row.mode !== 'auto' || row.transportIntent !== 'browser' || row.purpose === 'decision' || row.opening || row.requiresAuthorization ||
-        row.cancelledByUser || row.recovery || row.silenceBoundary || row.finishOwner || row.directTurn || row.queuedTurn ||
-        row.companionInputId || row.attachments?.length || row.images?.length || row.toolImages?.length || row.delivery ||
-        row.attachmentDelivery || row.toolTurnId || row.automation || row.objective || row.stages?.length || row.loopAfterTurn ||
-        !row.sessionId || !row.conversationId) return null;
-    const session = await getSession(row.sessionId);
-    const activity = session ? deliveryHooks?.activity?.(session) ?? { possible: !!session.activeTurnId, exact: !!session.activeTurnId } : null;
-    if (!session || session.conversationId !== row.conversationId || activity?.possible || activity?.exact ||
-        deliveryHooks?.recoveryAllowed?.(row.sessionId, row.conversationId) !== true ||
-        session.browserRecoveryDismissedAt !== undefined || isChatBlocked(row.conversationId) ||
-        await conversationWasSuperseded(row.conversationId) || inFlightToolCalls(row.conversationId) > 0) return null;
-    const [boundary] = await readRecentEvents(row.sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
-    if (boundary?.kind !== 'turn_end' || boundary.time > row.createdAt || boundary.outcome === 'stopped') return null;
-    const [newerMessage] = await readRecentEvents(row.sessionId, 1, { kinds: ['user_message'] });
-    if (newerMessage && newerMessage.time > row.createdAt) return null;
-    if (current.some(other => other.id !== row.id && other.sessionId === row.sessionId &&
-        (!terminal(other) || other.createdAt > row.createdAt))) return null;
-    const next: InputEntry = { ...row, state: 'queued', owner: null, dueAt: now, offeredAt: undefined,
-      completedTurnId: undefined, error: undefined, pickupFailedAt: undefined, pickupRetryCount: 1 };
-    await commit(current.map(entry => entry.id === row.id ? next : entry));
-    logInfo(`input ${row.id}: requeued the same browser message after one proven pre-Send pickup timeout`);
-    return next;
-  });
 }
 type InputCommitOptions = { notify?: boolean };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
@@ -1516,14 +1425,25 @@ async function publishHistory(): Promise<void> {
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
 }
-export function cancelInput(id: string): Promise<boolean> {
+export type CancellationScope = 'local' | 'exact-pending';
+export function cancelInput(id: string, scope: CancellationScope = 'local'): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
+    // An exact request withdrawal must win against Send authorization inside the
+    // same serialized outbox owner. It cannot withdraw a companion message.
+    if (scope === 'exact-pending' && (!selected || selected.purpose === 'decision' ||
+        deliveryProof(selected) !== 'pending' || selected.companionInputId || companionOf(current, selected))) return false;
     const found = selected && (companionOf(current, selected) ?? selected);
-    if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
+    if (!found) return false;
+    const retiringTool = scope === 'local' && found.state === 'tool';
+    if (!retiringTool && !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
+    // Cancellation withdraws future delivery, not a tool response already in flight.
+    // Keep its original receipt evidence regardless of whether that response arrives.
     await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
-      error: found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
+      ...(retiringTool ? { retiredToolHandoff: true as const } : {}),
+      error: retiringTool ? 'Cancelled. Prior tool delivery is unconfirmed; this input will not be offered again.'
+        : found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
         ? 'Not sent: this delivery was cancelled before Send was authorized.'
         : 'Cancelled locally. Delivery to ChatGPT is unconfirmed; the message may already have been sent.'
         : found.state === 'queued' ? undefined : entry.error } : entry));
@@ -1586,7 +1506,7 @@ async function settleToolInputFromFinal(row: InputEntry): Promise<InputEntry> {
   const final = await readCompletedFinal(row.sessionId, row.conversationId, call.turnId);
   if (!final || final.completedAt <= row.offeredAt || final.contentSeq <= call.seq ||
       inFlightToolCalls(row.conversationId) > 0) return row;
-  return { ...row, state: 'sent', toolTurnId: call.turnId, messageId: `input:${row.id}`, deliveredAt: final.completedAt, historyRecorded: false };
+  return { ...row, state: row.retiredToolHandoff ? 'cancelled' : 'sent', toolTurnId: call.turnId, messageId: `input:${row.id}`, deliveredAt: final.completedAt, historyRecorded: false };
 }
 
 /** Editing is possible only before handout. Recovery shares delivery custody,
@@ -1653,18 +1573,19 @@ export function sendQueuedInputNow(id: string): Promise<boolean> {
 }
 
 /** Revalidate the same durable claim immediately before sending; never hand out text again. */
-export function authorizeBrowserInput(id: string, owner: string, conversationId: string | null): Promise<boolean> {
+export function authorizeBrowserInput(id: string, owner: string, conversationId: string | null, browser?: string | null): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
-    if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
+    if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row) ||
+        (browser !== undefined && row.deliveryBrowser && row.deliveryBrowser !== browser)) return false;
     if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
       await commit(current.map(entry => sameDelivery(row, entry)
         ? { ...entry, state: 'queued', owner: null, offeredAt: undefined,
           requiresAuthorization: undefined, completedTurnId: undefined,
-          deliveryText: undefined, error: undefined, scheduledPickupSince: undefined }
+          deliveryText: undefined, error: undefined }
         : entry));
       logInfo(`input ${row.id}: scheduled claim released before Send: authored work arrived first`);
       return false;
@@ -1677,8 +1598,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
         await commit(current.map(entry => sameDelivery(row, entry)
           ? { ...entry, state: 'queued', owner: null, offeredAt: undefined,
             requiresAuthorization: undefined, completedTurnId: undefined,
-            deliveryText: undefined, error: undefined,
-            ...(entry.scheduled ? { scheduledPickupSince: undefined } : {}) }
+            deliveryText: undefined, error: undefined }
           : entry));
         logInfo(`input ${row.id}: scheduled claim released before Send: the chat moved on or the browser may no longer take it`);
       }
@@ -1732,46 +1652,44 @@ export function setInputAutomation(id: string, automation: NonNullable<InputArgs
     return true;
   });
 }
-/** How often a new chat whose tab vanished before anything reached it gets a fresh tab. */
-export const OPENING_REOPENS = 2;
-
-/** A missing elected tab is not replay authority. End only a never-handed-out opening. */
-export function failUnclaimedBrowserOpening(id: string, currentOwner: () => boolean, tab?: string): Promise<boolean> {
-  return lostBrowserOpening(id, currentOwner, tab).then(outcome => outcome === 'failed');
-}
-
 /**
- * A new chat whose elected tab vanished before anything reached it (#1950 follow-up, 2026-10-31):
- * nothing was offered, authorized or delivered, so its message was typed nowhere. It gets a fresh
- * tab, twice at most, rather than "Not sent" at once; after that it fails as before. Anything that
- * may have reached a page is never reopened.
+ * An authenticated companion observed its elected tab absent in a successful
+ * all-tab scan. Reconcile that placement against the exact current target and
+ * the original outbox row, without spending a retry budget or declaring a
+ * delivery failure. An authorized Send whose exact tab is gone instead ends
+ * its receipt wait as unconfirmed, retaining the original claim for a late
+ * acknowledgement. No text, claim or Send is issued by this operation.
  */
-export function lostBrowserOpening(id: string, currentOwner: () => boolean, tab?: string): Promise<'reopen' | 'failed' | 'kept'> {
+export function reconcileBrowserPlacement(id: string, currentOwner: (row: InputEntry) => boolean,
+  conversationId: string | null, lostClaimOwner?: string): Promise<'reopen' | 'unconfirmed' | false> {
   return serial(async () => {
     const current = await load();
     const row = current.find(entry => entry.id === id);
-    if (!currentOwner() || !row?.opening || row.state !== 'queued' || row.owner !== null || row.offeredAt !== undefined ||
-        row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined || row.conversationId ||
-        !row.sessionId || row.purpose || row.lifetime || row.branch) return 'kept';
-    const session = await getSession(row.sessionId);
-    if (!currentOwner() || session?.origin?.kind !== 'desktop' || session.conversationId) return 'kept';
-    const reopens = row.openingReopens ?? 0;
-    // The extension asks again for the same lost tab when the answer did not reach it: that is the
-    // grant it already has, not another tab spent (CodeRabbit on #1980).
-    if (tab !== undefined && reopens > 0 && row.openingReopenedTab === tab) {
-      logInfo(`input ${id}: the lost tab ${tab} was reported again; the fresh tab already granted for it stands`);
-      return 'reopen';
+    if (!row || !currentOwner(row) || !row.sessionId || companionOf(current, row) ||
+        row.purpose || row.lifetime || row.branch) return false;
+    // The original tab no longer exists. A spent authorization is not live
+    // browser custody and is never a reason to open or resend this input.
+    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && row.deliveredAt === undefined) {
+      if (!lostClaimOwner || row.owner !== lostClaimOwner || row.conversationId !== conversationId) return false;
+      await commit(current.map(entry => sameDelivery(row, entry)
+        ? { ...entry, state: 'cancelled', error: UNCONFIRMED_SEND } : entry));
+      logInfo(`input ${row.id}: original browser tab absent; receipt wait ended without replay`);
+      return 'unconfirmed';
     }
-    if (reopens < OPENING_REOPENS) {
-      await commit(current.map(entry => entry === row ? { ...entry, openingReopens: reopens + 1,
-        ...(tab !== undefined ? { openingReopenedTab: tab } : {}) } : entry));
-      logInfo(`input ${id}: its new chat's tab vanished before anything reached it; opening a fresh one (${reopens + 1} of ${OPENING_REOPENS})`);
+    if (!replaceablePlacement(row)) return false;
+    try {
+      if (await target(row) !== conversationId || !currentOwner(row)) return false;
+      if (conversationId === null && !row.opening) return false;
+      if (reversibleClaim(row)) {
+        // A report must name the exact offered document. Stale reports cannot
+        // revoke a newer claim on a reused tab. Preserve frozen bytes/boundary.
+        if (row.owner !== null && row.owner !== lostClaimOwner) return false;
+        if (row.owner !== null) await commit(current.map(entry => sameDelivery(row, entry)
+          ? (entry === row && row.directTurn && manualInput(row) && !row.companionInputId
+            ? deferLostDirectClaim(row) : { ...entry, owner: null }) : entry));
+      }
       return 'reopen';
-    }
-    await commit(current.map(entry => entry === row ? { ...entry, state: 'failed',
-      error: 'Not sent: the browser tab for this new chat was closed or lost. Review the message and send again.' } : entry));
-    logWarn(`input ${id}: not sent; its elected opening tab is absent before any browser claim, after ${OPENING_REOPENS} fresh tab(s)`);
-    return 'failed';
+    } catch { return false; }
   });
 }
 export function noteInputStartupError(id: string, error: string | null): Promise<InputEntry | null> {
@@ -1784,8 +1702,7 @@ export function noteInputStartupError(id: string, error: string | null): Promise
     // browser delivery. A failed project write must not be hidden by a wake result.
     try { await materializeOpening(row); }
     catch (failure) { error = 'Local chat setup failed: ' + (failure as Error).message; }
-    // Releasing the app's own hold makes the message due now: the browser's 60-second pickup
-    // window starts here, not when the message was first sent and held.
+    // Releasing the app's own hold makes the accepted message eligible again.
     const released = !error && !!row.error?.startsWith('Message queued. ');
     const next = { ...row, error: error ? error.slice(0, 200) : undefined, ...(released ? { dueAt: Math.max(row.dueAt, Date.now()) } : {}) };
     await commit(current.map(entry => entry === row ? next : entry));
@@ -2187,32 +2104,40 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+export function pendingBrowserInputs(delivery?: { browser: string | null; mayOpen: boolean; accepts: (conversationId: string | null, directTurn: InputEntry['directTurn']) => boolean; replaceUnavailable?: (browser: string) => boolean }): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string }; claimOwner?: string }>> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    const result: Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string }; claimOwner?: string }> = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
-    const scheduledPickupStarts = new Map<string, number>();
-    const scheduledPickupPauses = new Set<string>();
+    const deliveryAssignments = new Map<string, string>();
     for (const entry of ordered(current)) {
-      const pauseScheduledPickup = () => {
-        if (entry.scheduled && entry.scheduledPickupSince !== undefined) scheduledPickupPauses.add(entry.id);
-      };
-      if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
-      if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
-      if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
-      if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) { pauseScheduledPickup(); continue; }
-      if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
+      if (companionOf(current, entry)) continue;
+      if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) continue;
+      if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) continue;
+      if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) continue;
+      if (!(await browserInputAllowed(entry))) continue;
       try {
         const conversationId = await target(entry);
+        // An observational query cannot elect a browser. Only an eligible maintenance
+        // request may offer work, and the same transaction records new-chat custody.
+        // An available selected companion can replace an unavailable placement
+        // only before the first claim. The same serial transaction that offers
+        // work changes custody, so the previous browser cannot subsequently
+        // claim or authorize the old assignment.
+        const replace = !!(delivery?.browser && delivery.mayOpen && entry.deliveryBrowser &&
+          entry.deliveryBrowser !== delivery.browser && replaceablePlacement(entry) &&
+          delivery.replaceUnavailable?.(entry.deliveryBrowser));
+        if (delivery && (!delivery.accepts(conversationId, entry.directTurn) ||
+            (entry.deliveryBrowser && entry.deliveryBrowser !== delivery.browser && !replace) ||
+            (!conversationId && !entry.deliveryBrowser && (!delivery.mayOpen || !delivery.browser)))) continue;
         // A worker chat this app archived in ChatGPT has no message box until it is restored (#1701).
-        if (conversationId && !readyForWake(conversationId)) { pauseScheduledPickup(); continue; }
+        if (conversationId && !readyForWake(conversationId)) continue;
         // A new chat of a project with a native ChatGPT Project opens in that Project and nowhere
         // else: it waits while the Project is being created or could not be, never the root.
         // A branch is made where its source chat lives in ChatGPT, never on a Project's page.
         const chatgptProject = !conversationId && entry.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch
           ? (await getProject(entry.projectId))?.chatgpt : undefined;
-        if (chatgptProject && chatgptProject.state !== 'linked') { pauseScheduledPickup(); continue; }
+        if (chatgptProject && chatgptProject.state !== 'linked') continue;
         // Chats working at once (#1694): the app's own send waits its turn; the line is kept by first wait.
         // Last, after every other reason not to offer it: a message that cannot go yet anyway must not
         // hold a slot others could use (CodeRabbit on #2051).
@@ -2221,13 +2146,16 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           noteSlotWait(entry.id, refusal);
           const now = Date.now(), hold = entry.slotHold;
           if (refusal ? !hold?.open || now - hold.at >= SLOT_HELD_REFRESH_MS : hold?.open) slotHeld.set(entry.id, { at: now, open: !!refusal });
-          if (refusal) { pauseScheduledPickup(); continue; }
+          if (refusal) continue;
         }
         const [end] = !entry.silenceBoundary && manualInput(entry) && entry.sessionId
           ? await readRecentEvents(entry.sessionId, 1, { kinds: ['turn_start', 'turn_end'] }) : [];
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
+        if (delivery?.browser && (!entry.deliveryBrowser || replace))
+          deliveryAssignments.set(entry.id, delivery.browser);
         result.push({ id: entry.id, conversationId,
+          ...(delivery?.browser && reversibleClaim(entry) && entry.owner && !replace ? { claimOwner: entry.owner } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -2237,20 +2165,22 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           ...(chatgptProject?.state === 'linked' ? { project: chatgptProject.id } : {}),
           ...(entry.branch && !conversationId ? { branch: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId } } : {}),
           ...(entry.edit && conversationId ? { edit: { messageId: entry.edit.messageId } } : {}) });
-        if (entry.scheduled && entry.state === 'queued' && entry.scheduledPickupSince === undefined)
-          scheduledPickupStarts.set(entry.id, Date.now());
-      } catch { pauseScheduledPickup(); /* blocked/deleted stays user-visible */ }
+      } catch { /* blocked/deleted stays user-visible */ }
     }
-    if (slotHeld.size || scheduledPickupStarts.size || scheduledPickupPauses.size) {
+    if (slotHeld.size || deliveryAssignments.size) {
       const next = current.map(row => {
         let updated = row;
-        if (scheduledPickupPauses.has(row.id)) updated = { ...updated, scheduledPickupSince: undefined };
-        else if (scheduledPickupStarts.has(row.id) && updated.scheduledPickupSince === undefined)
-          updated = { ...updated, scheduledPickupSince: scheduledPickupStarts.get(row.id)! };
         if (slotHeld.has(row.id) && row.state === 'queued') updated = { ...updated, slotHold: slotHeld.get(row.id)! };
+        const root = companionOf(current, row) ?? row;
+        if (deliveryAssignments.has(root.id)) {
+          const browser = deliveryAssignments.get(root.id)!;
+          if (reversibleClaim(root) && root.deliveryBrowser && root.deliveryBrowser !== browser)
+            updated = { ...updated, deliveryBrowser: browser, owner: null };
+          else if (root === row) updated = { ...updated, deliveryBrowser: browser };
+        }
         return updated;
       });
-      // Pickup-clock metadata is durable but not a renderer-visible outbox change.
+      // Browser assignment is custody metadata; only slot-wait changes notify the renderer.
       await commit(next, { notify: slotHeld.size > 0 });
     }
     return result;
@@ -2623,11 +2553,17 @@ export async function ownSentResidue(conversationId: string, now = Date.now()): 
     .filter((row, index, all) => !row.messageId.startsWith('input:') && all.findIndex(other => other.messageId === row.messageId) === index);
 }
 
-export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false): Promise<InputEntry | null> {
+export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false, browser?: string | null, mayOpen = false): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
     if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (browser !== undefined && entry.deliveryBrowser && entry.deliveryBrowser !== browser) return null;
+    // A marked startup URL from either authored entry point may reach the
+    // selected companion before maintenance. Establish custody atomically
+    // with the claim; an unselected or already excluded browser cannot claim.
+    if (browser !== undefined && !conversationId && (!browser ||
+        (!entry.deliveryBrowser && !mayOpen))) return null;
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
@@ -2682,6 +2618,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     const suffix = instruction && !entry.text.includes(instruction) ? '\n\n' + instruction : '';
     let claimed: InputEntry;
     const prepareClaim = (checkpoint?: InputEntry) => prepare({ ...combinedInput(entry, checkpoint), ...(checkpoint ? { companionInputId: checkpoint.id } : {}), ...(completedTurnId ? { completedTurnId } : {}),
+      ...(browser ? { deliveryBrowser: browser } : {}),
       ...(entry.transportIntent === 'tool' ? { transportIntent: 'browser' } : {}),
       state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(), requiresAuthorization }, suffix);
     try {
@@ -2837,9 +2774,10 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
 /** A later exact call proves receipt of an earlier tool response, never of a queued task. */
 function toolInputReceipt(entry: InputEntry, sessionId: string, conversationId: string, startedAt: number): InputEntry {
   const deliveredAt = offered.get(entry.id);
-  return entry.sessionId === sessionId && entry.conversationId === conversationId && entry.state === 'tool' &&
+  return entry.sessionId === sessionId && entry.conversationId === conversationId &&
+    (entry.state === 'tool' || (entry.retiredToolHandoff && entry.deliveredAt === undefined)) &&
     deliveredAt !== undefined && startedAt > deliveredAt
-    ? { ...entry, state: 'sent', messageId: `input:${entry.id}`, deliveredAt, historyRecorded: false } : entry;
+    ? { ...entry, state: entry.retiredToolHandoff ? 'cancelled' : 'sent', messageId: `input:${entry.id}`, deliveredAt, historyRecorded: false } : entry;
 }
 /** Commit incoming receipt evidence before a handler decides whether user work remains. */
 export function acknowledgeToolInput(sessionId: string | null | undefined, conversationId: string | null | undefined, requestId: string | null | undefined, startedAt: number): Promise<void> {
@@ -2850,7 +2788,7 @@ export function acknowledgeToolInput(sessionId: string | null | undefined, conve
     const next = current.map(entry => toolInputReceipt(entry, sessionId, conversationId, startedAt));
     if (!next.some((entry, index) => entry !== current[index])) return;
     await commit(next);
-    for (const entry of next) if (terminal(entry)) offered.delete(entry.id);
+    for (const entry of next) if (terminal(entry) && (!entry.retiredToolHandoff || entry.deliveredAt !== undefined)) offered.delete(entry.id);
     await publishHistory();
   });
 }
@@ -2927,7 +2865,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
       await transition(current, next, automated, 'before-send');
     }
     for (const id of delivered) if (!offered.has(id)) offered.set(id, Date.now());
-    for (const entry of next) if (terminal(entry)) offered.delete(entry.id);
+    for (const entry of next) if (terminal(entry) && (!entry.retiredToolHandoff || entry.deliveredAt !== undefined)) offered.delete(entry.id);
     await publishHistory();
     return batch;
   });
@@ -3085,7 +3023,6 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       await commit(current.map(row => sameDelivery(entry, row) ? retry
         ? { ...row, state: 'queued', owner: null, offeredAt: undefined, sendAuthorizedAt: undefined, requiresAuthorization: undefined,
           ...(row.scheduled ? { completedTurnId: undefined } : {}),
-          ...(row.scheduled ? { scheduledPickupSince: undefined } : {}),
           deliveryText: undefined, error: undefined, notTakenRetries: (row.notTakenRetries ?? 0) + 1 }
         : { ...row, state: 'failed', error: NOT_TAKEN_FAILED } : row));
       if (!retry) {

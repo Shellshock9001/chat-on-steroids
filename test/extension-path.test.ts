@@ -41,7 +41,7 @@ it('materializes a packaged extension into a stable per-user folder', async () =
     }
   }));
 
-  const { extensionDir } = await import('../src/main/extension-path.js');
+  const { extensionDir, publishExtension } = await import('../src/main/extension-path.js');
   const first = extensionDir();
   expect(first).toBe(path.join(userData, 'extension'));
   expect(first).not.toContain('ephemeral-appimage-mount');
@@ -53,6 +53,8 @@ it('materializes a packaged extension into a stable per-user folder', async () =
   // to Load unpacked again from a new versioned directory.
   await fs.writeFile(path.join(bundled, 'background.js'), 'updated package');
   expect(extensionDir()).toBe(first);
+  expect(await fs.readFile(path.join(first!, 'background.js'), 'utf8')).toBe('current package');
+  expect(publishExtension()).toBe(first);
   expect((await fs.stat(first!)).ino).toBe(publishedInode);
   expect(await fs.readFile(path.join(first!, 'background.js'), 'utf8')).toBe('updated package');
 
@@ -96,8 +98,10 @@ it('repairs a stale destination shape with a complete staged extension instead o
     }
   }));
 
-  const { extensionDir } = await import('../src/main/extension-path.js');
+  const { extensionDir, publishExtension } = await import('../src/main/extension-path.js');
   expect(extensionDir()).toBe(stable);
+  expect(await fs.readFile(path.join(stable, 'background.js'), 'utf8')).toBe('old background');
+  expect(publishExtension()).toBe(stable);
   expect((await fs.stat(stable)).ino).toBe(publishedInode);
   expect(await fs.readFile(path.join(stable, 'background.js'), 'utf8')).toBe('new background');
   expect(await fs.readFile(path.join(stable, 'icons', 'icon128.png'), 'utf8')).toBe('new icon');
@@ -193,10 +197,9 @@ it('restores an interrupted in-place update even when the mixed published tree s
   const { extensionDir } = await import('../src/main/extension-path.js');
   expect(extensionDir()).toBe(stable);
   expect((await fs.stat(stable)).ino).toBe(publishedInode);
-  // Recovery first restores the complete old copy, then this same startup safely applies the
-  // complete bundled update. The important invariant is that neither step replaces the root.
-  expect(await fs.readFile(path.join(stable, 'background.js'), 'utf8')).toBe('next package');
-  expect(JSON.parse(await fs.readFile(path.join(stable, 'manifest.json'), 'utf8'))).toEqual({ version: '2.0.3' });
+  // Passive recovery restores the complete old copy; only explicit publication upgrades it.
+  expect(await fs.readFile(path.join(stable, 'background.js'), 'utf8')).toBe('last complete package');
+  expect(JSON.parse(await fs.readFile(path.join(stable, 'manifest.json'), 'utf8'))).toEqual({ version: '2.0.2' });
   await expect(fs.access(backup)).rejects.toBeDefined();
   await expect(fs.access(stage)).rejects.toBeDefined();
 });
@@ -208,7 +211,8 @@ it('offers a newer extension build without touching the folder until an idle ext
   const userData = path.join(base, 'user-data');
   await fs.mkdir(bundled, { recursive: true });
   await fs.writeFile(path.join(bundled, 'manifest.json'), JSON.stringify({ version: '9.9.9' }));
-  await fs.writeFile(path.join(bundled, 'build-stamp.txt'), 'bbbbbbbbbbbb\n');
+  await fs.writeFile(path.join(bundled, 'build-stamp.txt'), 'cccccccccccc\n');
+  await fs.writeFile(path.join(bundled, 'background.js'), "const workerStampValue = 'bbbbbbbbbbbb';\n");
   Object.defineProperty(process, 'resourcesPath', { configurable: true, writable: true, value: resources });
   vi.doMock('electron', () => ({ app: { isPackaged: true, getPath: (name: string) => (name === 'userData' ? userData : ''), getAppPath: () => base! } }));
   const { extensionUpdateOffer, prepareExtensionUpdate, materializedExtensionBuild } = await import('../src/main/extension-path.js');
@@ -220,4 +224,7 @@ it('offers a newer extension build without touching the folder until an idle ext
   expect(prepareExtensionUpdate('bbbbbbbbbbbb')).toBeNull();
   expect(prepareExtensionUpdate('aaaaaaaaaaaa')).toEqual({ build: 'bbbbbbbbbbbb', ready: true });
   expect(materializedExtensionBuild()).toBe('bbbbbbbbbbbb');
+  // A legacy worker reading the new package digest is still offered the actual code build.
+  expect(extensionUpdateOffer('cccccccccccc')).toEqual({ build: 'bbbbbbbbbbbb' });
+  expect(prepareExtensionUpdate('cccccccccccc')).toEqual({ build: 'bbbbbbbbbbbb', ready: true });
 });

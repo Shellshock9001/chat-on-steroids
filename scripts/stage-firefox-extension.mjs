@@ -1,4 +1,5 @@
-import { cp, copyFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
+import { stageExtension } from './write-extension-stamp.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FIREFOX_ADDON_ID, FIREFOX_UPDATE_URL } from './firefox-update-manifest.mjs';
@@ -68,19 +69,21 @@ async function safeOutput(output) {
   return resolved;
 }
 
-export async function stageFirefoxExtension(output = defaultOutput, build = process.env.FIREFOX_BUILD ?? '') {
+export async function stageFirefoxExtension(output = defaultOutput, build = process.env.FIREFOX_BUILD ?? '', version) {
   const target = await safeOutput(output);
   const sourceManifest = JSON.parse(await readFile(path.join(extensionRoot, 'manifest.json'), 'utf8'));
-
-  await mkdir(releaseRoot, { recursive: true });
-  await rm(target, { recursive: true, force: true });
-  await cp(extensionRoot, target, { recursive: true, force: true });
-  await writeFile(path.join(target, 'manifest.json'), `${JSON.stringify(firefoxManifest(sourceManifest, build), null, 2)}\n`, 'utf8');
-  await copyFile(path.join(root, 'LICENSE'), path.join(target, 'LICENSE'));
+  const manifest = firefoxManifest(sourceManifest, build);
+  // Signing checks use an intentionally non-release version. It must be part of the
+  // built payload, not an edit made after recording its digest.
+  if (version !== undefined) {
+    if (!/^\d+\.\d+\.\d+\.[1-9]\d*$/.test(version)) throw new Error('Invalid signing-check version');
+    manifest.version = version;
+  }
+  stageExtension(target, manifest);
   return target;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const target = await stageFirefoxExtension(process.argv[2] ?? defaultOutput);
+  const target = await stageFirefoxExtension(process.argv[2] ?? defaultOutput, undefined, process.argv[3]);
   process.stdout.write(`${target}\n`);
 }

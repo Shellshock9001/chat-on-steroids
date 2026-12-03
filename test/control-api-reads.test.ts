@@ -29,7 +29,7 @@ vi.mock('electron', () => ({
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { initDurableStore, flushDurable } = await import('../src/main/durable.js');
-const { appendEvent, createSession, initSessionStore, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, initSessionStore, resetSessionStoreForTests, upsertMessageEvent, upsertNativeImageEvent, writeAsset } = await import('../src/main/session/store.js');
 const { acknowledgeBrowserInput, cancelInput, claimBrowserInput, deliveryProof, enqueueInput } = await import('../src/main/session/input.js');
 const { logInfo, logWarn, logError } = await import('../src/main/logger.js');
 const { redactSecretText } = await import('../src/main/redaction.js');
@@ -130,7 +130,7 @@ describe('read routes', () => {
   it('are listed by health and need the token like every other route', async () => {
     const health = await call('/v1/health');
     expect(health.body.routes).toEqual([
-      '/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/inputs/{id}', '/v1/inputs/{id}/answer', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models'
+      '/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/automation', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/inputs/{id}', '/v1/inputs/{id}/answer', '/v1/inputs/{id}/images/{position}', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models'
     ]);
     for (const route of ['/v1/sessions', `/v1/sessions/${sessionId}`, `/v1/sessions/${sessionId}/events`, '/v1/inputs', '/v1/agents', '/v1/log', '/v1/models']) {
       expect((await call(route, {})).status).toBe(401);
@@ -664,6 +664,36 @@ describe('input outbox', () => {
     expect((await call(`/v1/inputs/${randomUUID()}/answer`)).status).toBe(404);
   });
 
+  it('returns only a retained image preview bound to the exact admitted input and turn', async () => {
+    const imageSession = await createSession({title:'Image preview test', conversationId:'chat-image-test'});
+    const id = randomUUID();
+    await enqueueInput({id, sessionId:imageSession.id, text:'Generate image', mode:'auto', dueAt:Date.now(), model:null, reasoningEffort:null});
+    expect((await call(`/v1/inputs/${id}/images/1`)).body.state).toBe('pending');
+    expect(await claimBrowserInput(id,'image-browser','chat-image-test')).not.toBeNull();
+    expect(await acknowledgeBrowserInput(id,'image-browser','chat-image-test','image-prompt')).toBe(true);
+    const time=Date.now();
+    await appendEvent(imageSession.id,{kind:'user_message',source:'extension',time,messageId:'image-prompt',inputId:id,conversationId:'chat-image-test',message:text('Generate image')});
+    await appendEvent(imageSession.id,{kind:'turn_start',source:'extension',time:time+1,turnId:'image-turn'});
+    const sharp = (await import('sharp')).default;
+    const bytes=await sharp({create:{width:3,height:4,channels:3,background:'#124678'}}).webp().toBuffer();
+    const asset=await writeAsset(imageSession.id,bytes,'image/webp');
+    const event={kind:'native_image' as const,source:'extension' as const,time:time+2,turnId:'image-turn',messageId:'image-message',providerAssetId:'typed-pointer',providerRole:'tool' as const,previewStatus:'available' as const,previewWidth:3,previewHeight:4,asset};
+    const stored=(await upsertNativeImageEvent(imageSession.id,event)).event;
+    const position=stored.origin ?? stored.seq;
+    const route=`/v1/inputs/${id}/images/${position}`;
+    expect((await call(route,{})).status).toBe(401);
+    const result=await call(route);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({state:'available',inputId:id,turnId:'image-turn',position,revision:stored.seq,rendition:'preview',mimeType:'image/webp',width:3,height:4,bytes:bytes.length});
+    expect(Buffer.from(result.body.data,'base64')).toEqual(bytes);
+    expect(result.body).not.toHaveProperty('providerAssetId');
+    expect(result.body).not.toHaveProperty('asset');
+    expect((await call(`/v1/inputs/${id}/images/${position+1}`)).status).toBe(404);
+    await appendEvent(imageSession.id,{kind:'user_message',source:'extension',time:time+3,messageId:'other-prompt',inputId:randomUUID(),message:text('Other request')});
+    const unrelated=(await upsertNativeImageEvent(imageSession.id,{...event,time:time+4,turnId:'other-turn',messageId:'other-image',providerAssetId:'other-pointer'})).event;
+    expect((await call(`/v1/inputs/${id}/images/${unrelated.origin ?? unrelated.seq}`)).status).toBe(404);
+  });
+
   it('lists queued messages with text cut and redacted and without delivery internals', async () => {
     const queued = await enqueueInput({
       id: randomUUID(),
@@ -682,11 +712,13 @@ describe('input outbox', () => {
     expect(row.text.chars).toBeGreaterThan(4_000);
     expect(JSON.stringify(all.body)).not.toContain(apiKey);
     expect(Object.keys(row).sort()).toEqual([
-      'attachments', 'automatic', 'cancelledByUser', 'conversationId', 'createdAt', 'deliveredAt', 'deliveredSessionId', 'delivery',
-      'dueAt', 'error', 'id', 'images', 'messageId', 'mode', 'model', 'offeredAt', 'purpose', 'queueOrder', 'reasoningEffort',
+      'attachments', 'automatic', 'cancelledByUser', 'conversationId', 'createdAt', 'deliveredAt', 'deliveredSessionId', 'delivery', 'deliveryFinal',
+      'dueAt', 'error', 'id', 'images', 'messageId', 'mode', 'model', 'offeredAt', 'openingAssigned', 'purpose', 'queueOrder', 'reasoningEffort',
       'requiresAuthorization', 'sendAuthorizedAt', 'sessionId', 'state', 'text', 'transportIntent'
     ]);
     expect(row.delivery).toBe('pending');
+    expect(row.deliveryFinal).toBe(false);
+    expect(row.openingAssigned).toBe(false);
     const direct = await call(`/v1/inputs/${queued.id}`);
     expect(direct.status).toBe(200);
     expect(direct.body).toEqual({ input: row });

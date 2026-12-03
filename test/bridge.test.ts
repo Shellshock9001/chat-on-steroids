@@ -71,7 +71,6 @@ const {
   bridgePort,
   bridgeStatus,
   companionDiagnostics,
-  browserPickupContext,
   recoveryStoppedChats,
   sessionControlsFor,
   cancelAssistantRecovery,
@@ -292,7 +291,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; family?: string; userAgent?: string } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -306,7 +305,8 @@ function request(
   if (options.browser) headers['x-extension-browser'] = options.browser;
   if (options.host) headers['x-extension-host'] = options.host;
   if (options.engine) headers['x-extension-engine'] = options.engine;
-  if (options.userAgent) headers['user-agent'] = options.userAgent;
+  if (options.family) headers['x-extension-family'] = options.family;
+  if (options.userAgent || options.browser) headers['user-agent'] = options.userAgent ?? 'Chrome/140.0.0.0';
   if (payload !== null) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = String(Buffer.byteLength(payload));
@@ -479,17 +479,12 @@ describe('lost first-message opening', () => {
         body: { id: row.id, tab: 7, stage: 'ready' }
       });
       if (phase === 'unclaimed') {
-        // Nothing reached the lost tab: twice a fresh one (the extension forgets the old), then Not sent.
         expect(reply.body).toEqual({ ok: true, reopen: true });
-        expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', openingReopens: 1 });
-        // The same lost tab again (its answer never reached the extension): the same grant, nothing spent.
-        expect((await request('POST', '/input/opening-unavailable', { browser, body: { id: row.id, tab: 7, stage: 'ready' } })).body).toEqual({ ok: true, reopen: true });
-        expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', openingReopens: 1, openingReopenedTab: `${browser}:7` });
-        expect((await request('POST', '/input/opening-unavailable', { browser, body: { id: row.id, tab: 8, stage: 'ready' } })).body).toEqual({ ok: true, reopen: true });
-        expect((await request('POST', '/input/opening-unavailable', { browser, body: { id: row.id, tab: 9, stage: 'ready' } })).body).toEqual({ ok: true });
-        expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed' });
-        expect(await input.pendingBrowserInputs()).toEqual([]);
-        expect(await input.claimBrowserInput(row.id, '7:late-document:0', null, true)).toBeNull();
+        for (const tab of [7, 8, 9, 10, 11]) {
+          expect((await request('POST', '/input/opening-unavailable', { browser, body: { id: row.id, tab, stage: 'ready' } })).body).toEqual({ ok: true, reopen: true });
+        }
+        expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+        expect(await input.pendingBrowserInputs()).toContainEqual({ id: row.id, conversationId: null });
       } else {
         expect(reply.status).toBe(['claimed', 'authorized'].includes(phase) ? 200 : 409);
         expect(reply.body.ok).not.toBe(true);
@@ -792,10 +787,8 @@ describe('who is allowed to talk to it', () => {
       page: { composer: true, sendArea: false, modelMenu: true, plusMenu: false, language: null }
     });
     expect(JSON.stringify(snapshot)).not.toContain('must not be forwarded');
-    // #1878: the same counts go into the log line of a message no browser picked up.
-    expect(browserPickupContext()).toMatch(/^wake channel (not )?connected; ChatGPT tabs 5 open, 1 discarded, 1 frozen, 0 loading, 0 in the background window, reported \d+ s ago$/);
     resetBridgeForTests();
-    expect(browserPickupContext()).toMatch(/^wake channel (not )?connected; no tab report from the browser yet$/);
+    expect(await companionDiagnostics()).toBeNull();
   });
 
   it('keeps the extension preferences it stored and hands them and the app language back in /status', async () => {
@@ -1990,7 +1983,36 @@ describe('activity feed', () => {
       attributionMethod: 'request_id'
     });
   });
-  it('hands a new chat to one browser only while that browser keeps polling', async () => {
+  it.each([undefined, 'control-api'] as const)('elects only the selected available browser and never on GET status (%s)', async via => {
+    await pair();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const before = getConfig().ui.chatBrowser;
+    const id = randomUUID(), edge = 'edgeprofile1234567890', other = 'otheredgeprofile123456';
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'edge' } });
+      await input.enqueueInput({ id, sessionId: null, text: 'Native authored task', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null, via });
+      const status = (browser: string, family: string, body: Record<string, unknown> = {}) => request('POST', '/status', { browser, family, body: { openConversations: [], ...body } });
+      expect((await request('GET', '/status', { browser: edge, family: 'edge' })).body.inputs).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await status('chromeprofile12345678', 'chrome')).body.inputs).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await status(edge, 'edge', { chatgptAccess: false })).body.inputs).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await status(edge, 'edge', { chatGptSignedIn: false })).body.inputs).not.toContainEqual(expect.objectContaining({ id }));
+      expect((await input.listInputs()).find(row => row.id === id)?.deliveryBrowser).toBeUndefined();
+      expect((await status(edge, 'edge', { chatGptSignedIn: true, chatgptAccess: true })).body.inputs).toContainEqual({ id, conversationId: null });
+      expect((await input.listInputs()).find(row => row.id === id)?.deliveryBrowser).toBe(edge);
+      expect((await status(other, 'edge')).body.inputs).not.toContainEqual(expect.objectContaining({ id }));
+      const owner = '7:customer-doc:1';
+      expect((await request('POST', '/input/claim', { browser: edge, family: 'edge', body: { id, owner, conversationId: null, requiresAuthorization: true } })).body.input).toMatchObject({ id });
+      expect((await request('POST', '/input/claim', { browser: other, family: 'edge', body: { id, owner, conversationId: null, authorize: true } })).body.ok).toBe(false);
+      expect((await request('POST', '/input/fail', { browser: other, family: 'edge', body: { id, owner, error: 'wrong profile' } })).status).toBe(409);
+      expect((await request('POST', '/input/claim', { browser: edge, family: 'edge', body: { id, owner, conversationId: null, authorize: true } })).body.ok).toBe(true);
+    } finally {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: before } });
+      input.resetInputForTests(); await writeDurableNow('session-input', []);
+    }
+  });
+  it('reconciles unavailable browser placement across outage and outbox reload', async () => {
     // Live 2026-09-29: with the extension in two browsers, one opened the elected tab and left it
     // blank while an idle tab in the other browser typed and sent the same opening message.
     await pair();
@@ -2008,15 +2030,27 @@ describe('activity feed', () => {
       expect(await offered(second)).toBe(false);
       expect((await request('POST', '/input/claim', { body: { id, owner: '9:other-browser:0', conversationId: null }, browser: second })).body.input).toBeNull();
       expect(await offered(first)).toBe(true);
-      // An older extension without an id is not told apart, as before.
-      expect(await offered()).toBe(true);
-      // The first browser went away: the other one may take the opening over.
+      // A request without a paired browser instance cannot acquire the same opening.
+      expect(await offered()).toBe(false);
+      // The previous companion is no longer observed live, but the durable
+      // request itself is still unclaimed. Reassign placement, not a Send.
       now += 61_000;
+      input.resetInputForTests();
       expect(await offered(second)).toBe(true);
-      now += 1_000;
       expect(await offered(first)).toBe(false);
-      expect((await request('POST', '/input/claim', { body: { id, owner: '9:other-browser:0', conversationId: null }, browser: second })).body.input)
-        .toMatchObject({ id });
+      expect((await request('POST', '/input/claim', { body: { id, owner: '9:old-browser:0', conversationId: null }, browser: first })).body.input)
+        .toBeNull();
+      expect((await request('POST', '/input/claim', { body: { id, owner: '9:current-browser:0', conversationId: null, requiresAuthorization: true }, browser: second })).body.input)
+        .toMatchObject({ id, deliveryBrowser: second });
+      now += 61_000;
+      expect(await offered(first)).toBe(true);
+      expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ deliveryBrowser: first, state: 'browser', owner: null });
+      expect((await request('POST', '/input/claim', { body: { id, owner: '9:current-browser:0', conversationId: null, authorize: true }, browser: second })).body.ok).toBe(false);
+      expect((await request('POST', '/input/claim', { body: { id, owner: '12:new-doc:0', conversationId: null, requiresAuthorization: true }, browser: first })).body.input).toMatchObject({ id });
+      expect((await request('POST', '/input/claim', { body: { id, owner: '12:new-doc:0', conversationId: null, authorize: true }, browser: first })).body.ok).toBe(true);
+      now += 24 * 60 * 60_000;
+      expect(await offered(second)).toBe(false);
+      expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ deliveryBrowser: first, state: 'browser', owner: '12:new-doc:0' });
     } finally {
       clock.mockRestore();
       input.resetInputForTests();
@@ -2100,8 +2134,8 @@ describe('activity feed', () => {
       await input.enqueueInput({ id, sessionId: null, text: 'Open one chat', mode: 'auto', dueAt: now, model: null, reasoningEffort: null });
       const offered = async (browser: string, host: string) => ((await request('POST', '/status', { body: { openConversations: [] }, browser, host })).body.inputs as Array<{ id: string }>)
         .some(row => row.id === id);
-      // The built-in browser has not shown up: Chrome keeps working rather than nobody.
-      expect(await offered(chrome, 'browser')).toBe(true);
+      // New work waits for the selected browser; it cannot be opened elsewhere.
+      expect(await offered(chrome, 'browser')).toBe(false);
       expect(await offered(builtIn, 'cos')).toBe(true);
       expect(await offered(chrome, 'browser')).toBe(false);
       const other = (await request('POST', '/status', { body: { openConversations: [] }, browser: chrome, host: 'browser' })).body;
@@ -2127,26 +2161,28 @@ describe('activity feed', () => {
     await writeDurableNow('session-input', []);
     const id = randomUUID();
     const owner = '31:fresh-opening-document:0';
+    const browser = 'reservedopeningbrowser1234';
     const conversationId = '24242424-4646-4848-8a8a-626262626262';
     const requestId = 'wfr_reserved_opening_first_call';
     try {
       const row = await input.enqueueInput({ id, sessionId: null, text: 'Open the exact reserved task', mode: 'auto',
         dueAt: Date.now(), model: null, reasoningEffort: null });
       expect(row).toMatchObject({ id, sessionId: id, opening: true, conversationId: null });
-      expect((await request('POST', '/input/claim', { body: {
+      expect((await request('POST', '/status', { browser, body: { openConversations: [] } })).body.inputs).toContainEqual({ id, conversationId: null });
+      expect((await request('POST', '/input/claim', { browser, body: {
         id, owner, conversationId: null, requiresAuthorization: true
       } })).body.input).toMatchObject({ id, owner, opening: true });
-      expect((await request('POST', '/input/claim', { body: {
+      expect((await request('POST', '/input/claim', { browser, body: {
         id, owner, conversationId: null, authorize: true
       } })).body).toEqual({ ok: true });
 
-      expect((await request('POST', '/input/bind', { body: { id, owner, conversationId } })).body).toEqual({ ok: true });
+      expect((await request('POST', '/input/bind', { browser, body: { id, owner, conversationId } })).body).toEqual({ ok: true });
       const mapped = await request('POST', '/correlations', { body: { conversationId, calls: [{
         messageId: 'reserved-opening-call', tool: 'read', order: 0, answered: false,
         requestId, createTime: Date.now() / 1000
       }] } });
       expect(mapped.body).toMatchObject({ ok: true, sessionId: id, confirmed: [requestId], complete: true });
-      expect((await request('POST', '/input/ack', { body: {
+      expect((await request('POST', '/input/ack', { browser, body: {
         id, owner, conversationId, messageId: 'reserved-opening-user'
       } })).body).toEqual({ ok: true });
 
@@ -17816,7 +17852,7 @@ describe('the goal loop over the bridge', () => {
 
   // 2026-11-03 (Mac): the person's Continue reached the chat's page, which held it while ChatGPT still
   // answered; a minute later the app failed it as "the browser did not pick up this message".
-  it('keeps a queued message the chat\'s page holds until ChatGPT\'s answer ends, and fails it only once no page holds it', async () => {
+  it('keeps a queued message the chat\'s page holds until ChatGPT\'s answer ends, including a delayed pickup', async () => {
     vi.useFakeTimers();
     const input = await import('../src/main/session/input.js');
     const { resetInputForTests, enqueueInput, listInputs } = input;
@@ -17841,7 +17877,9 @@ describe('the goal loop over the bridge', () => {
         expect(await row()).toMatchObject({ state: 'queued', pageHold: { reason: 'still-answering' } });
       }
       await vi.advanceTimersByTimeAsync(60_001);
-      expect(await row()).toMatchObject({ state: 'failed', error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+      expect(await row()).toMatchObject({ state: 'queued' });
+      expect(await input.cancelInput(id)).toBe(true);
+      expect(await row()).toMatchObject({ state: 'cancelled' });
     } finally { resetInputForTests(); vi.useRealTimers(); }
   });
 
@@ -18159,8 +18197,7 @@ describe('the goal loop over the bridge', () => {
       await request('POST', '/closed', { body: { conversationId: chat, manual: true } });
       expect((await getSession(session.id))?.browserRecoveryDismissedAt).toBeDefined();
 
-      // Seed only the durable state produced by the known pre-Send timeout. Startup runs the
-      // real retry monitor; the dismissed-session check must refuse it before wakeBrowserUrl.
+      // Seed a historical terminal no-send receipt. Startup must not resurrect it.
       const rows = await input.listInputs();
       await writeDurableNow('session-input', rows.map(entry => entry.id === row.id ? {
         ...entry,
@@ -18176,7 +18213,7 @@ describe('the goal loop over the bridge', () => {
       const port = await startBridge();
       expect(port).not.toBeNull();
       base = `http://127.0.0.1:${port}`;
-      // startBridge starts the monitor without awaiting its best-effort scan.
+      // Give startup recovery a turn; a historical terminal receipt never becomes a new wake.
       await new Promise<void>(resolve => realSetTimeout(resolve, 50));
 
       expect(recoveryBrowserWake).not.toHaveBeenCalled();
@@ -19309,6 +19346,13 @@ describe('which extension build is running', () => {
     const stale = { body: { id: 'x', client: 'stale-client' }, extensionBuild: 'deadbeefcafe' };
     const alone = await request('POST', '/commands/redeem', stale);
     expect(alone.body.error, 'a lone older browser keeps working').not.toBe('stale_extension_build');
+    await request('GET', '/hello', { auth: null, extensionBuild: SHIPPED });
+    expect((await request('POST', '/commands/redeem', stale)).body.error,
+      'an unauthenticated announcement does not establish current companion custody').not.toBe('stale_extension_build');
+    const incompatible = await request('GET', '/status', { extensionBuild: SHIPPED, protocol: BRIDGE_PROTOCOL - 1 });
+    expect(incompatible.status).toBe(426);
+    expect((await request('POST', '/commands/redeem', stale)).body.error,
+      'an incompatible worker does not establish current companion custody').not.toBe('stale_extension_build');
     await request('GET', '/status', { extensionBuild: SHIPPED });
     const refused = await request('POST', '/commands/redeem', stale);
     expect(refused.status).toBe(409);
@@ -19702,7 +19746,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
     try {
       // A protocol-14 companion would mistake null for completion and drop its helper owner.
       expect((await request('POST', '/status', { protocol: 14, body: { openConversations: [] } })).status).toBe(426);
-      const status = await request('POST', '/status', { body: { openConversations: [] } });
+      const status = await request('POST', '/status', { browser: 'projectstatusbrowser1234', body: { openConversations: [] } });
       expect(status.status).toBe(200);
       expect(status.body).toMatchObject({ ok: true, projectCreateRequests: null });
       expect(Array.isArray(status.body.stopTurns)).toBe(true);
@@ -19742,13 +19786,14 @@ describe('native ChatGPT Project for a new CoS project', () => {
     const project = await newProject('native-claim');
     const id = (project.chatgpt as { requestId: string }).requestId;
     const row = await input.enqueueInput({ id: randomUUID(), projectId: project.id, sessionId: null, text: 'Start here', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-    const claim = (body: Record<string, unknown>) => request('POST', '/input/claim', { body: { id: row.id, owner: '9:page:0', conversationId: null, ...body } });
+    const browser = 'nativeprojectbrowser1234';
+    const claim = (body: Record<string, unknown>) => request('POST', '/input/claim', { browser, body: { id: row.id, owner: '9:page:0', conversationId: null, ...body } });
     // Not yet created: no page may take it, wherever it is.
     expect((await claim({ project: nativeId })).body.input).toBeNull();
     await request('POST', '/project-create', { body: { id, action: 'claim', client: 'doc' } });
     await request('POST', '/project-create', { body: { id, action: 'arm', client: 'doc' } });
     await request('POST', '/project-create', { body: { id, action: 'done', client: 'doc', chatgptId: nativeId } });
-    const offered = ((await request('POST', '/status', { body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
+    const offered = ((await request('POST', '/status', { browser, body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
       .find(entry => entry.id === row.id);
     expect(offered).toMatchObject({ project: nativeId });
     expect((await claim({})).body.input).toBeNull();

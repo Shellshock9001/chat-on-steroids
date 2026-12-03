@@ -41,7 +41,7 @@ export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
-import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, reconcileBrowserPlacement, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -66,7 +66,7 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
+import type { BridgeStatus, ChatBrowser, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord } from '../shared/session.js';
@@ -785,7 +785,20 @@ function browserOf(req: http.IncomingMessage): string | null {
   const id = req.headers['x-extension-browser'];
   return typeof id === 'string' && /^[a-z0-9]{16,64}$/.test(id) ? id : null;
 }
-const browserSeenAt = new Map<string, number>();
+/** Browser family is a routing hint, never authentication. The pairing token authenticates requests. */
+function openingBrowserFamily(req: http.IncomingMessage): ChatBrowser | null {
+  if (req.headers['x-extension-host'] === 'cos') return 'cos';
+  const family = req.headers['x-extension-family'];
+  if (family === 'chrome' || family === 'edge' || family === 'brave' || family === 'firefox') return family;
+  const ua = String(req.headers['user-agent'] ?? '');
+  if (geckoExtension(req)) return 'firefox';
+  if (/\bEdg(?:A|iOS)?\//.test(ua)) return 'edge';
+  if (/\bBrave\//.test(ua)) return 'brave';
+  if (/\bChrome\//.test(ua)) return 'chrome';
+  return null;
+}
+type BrowserMaintenance = { family: ChatBrowser | null; at: number; chats: ReadonlySet<string>; canOpen: boolean; signedIn: boolean | null; chatgptAccess: boolean | null; build: string | null; protocol: number | null };
+const browserMaintenance = new Map<string, BrowserMaintenance>();
 /** Until when a browser's extension reloads into a new build; it takes no new message meanwhile. */
 const extensionReloads = new Map<string, number>();
 const EXTENSION_RELOAD_PAUSE_MS = 20_000;
@@ -801,33 +814,25 @@ function extensionReloading(req: http.IncomingMessage): boolean {
   extensionReloads.delete(browserOf(req) ?? '');
   return false;
 }
-/** How long a browser keeps a new chat it was handed after it stops polling. */
-const OPENING_CUSTODY_MS = 60_000;
-/** New-chat inputs and the one browser each was first handed to. */
-const openingCustody = new Map<string, string>();
+/** Freshness of observations of already-open conversations, not a new-chat ownership lease. */
+const CHAT_PRESENCE_MS = 60_000;
 
-/**
- * Whether another browser holds this new-chat input. With the extension in two browsers both
- * polled the same opening: measured 2026-09-29, one browser opened the elected tab and left it
- * blank while an idle tab in the other browser typed and sent the message. An opening belongs to
- * the first browser that is handed it, for as long as that browser keeps polling.
- */
-function openingHeldElsewhere(inputId: string, browser: string | null): boolean {
-  if (!browser) return false;
-  const holder = openingCustody.get(inputId);
-  if (holder && holder !== browser && Date.now() - (browserSeenAt.get(holder) ?? 0) < OPENING_CUSTODY_MS) return true;
-  openingCustody.set(inputId, browser);
-  return false;
+/** Only actual maintenance observations can establish the selected browser's ability to accept work. */
+export function selectedBrowserState(): NonNullable<BridgeStatus['selectedBrowser']> {
+  const family = getConfig().ui.chatBrowser ?? 'chrome';
+  const observed = [...browserMaintenance.values()].filter(row => row.family === family).sort((a, b) => b.at - a.at);
+  const live = observed.filter(row => Date.now() - row.at < CHAT_PRESENCE_MS);
+  const current = live.find(row => row.canOpen) ?? live[0];
+  return { family, present: live.length > 0, acceptsOpenings: live.some(row => row.canOpen),
+    lastSeenAt: current?.at ?? observed[0]?.at ?? null, signedIn: current?.signedIn ?? null, chatgptAccess: current?.chatgptAccess ?? null,
+    build: current?.build ?? null, protocol: current?.protocol ?? null, releaseBuild: shippedExtensionBuild() };
 }
-
-/** The chats each browser reported open in its last maintenance pass. */
-const browserChats = new Map<string, ReadonlySet<string>>();
 
 /** The browsers that reported this chat open and are still polling. */
 function chatHolders(conversationId: string): string[] {
   const now = Date.now();
-  return [...browserChats]
-    .filter(([browser, chats]) => chats.has(conversationId) && now - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS)
+  return [...browserMaintenance]
+    .filter(([, row]) => row.chats.has(conversationId) && now - row.at < CHAT_PRESENCE_MS)
     .map(([browser]) => browser);
 }
 
@@ -880,12 +885,12 @@ const pendingReveals: Array<{ conversationId: string; settle: (shown: boolean) =
 const imageExportBrowsers = new Map<string, number>();
 export function imageExportCapable(): boolean {
   const now = Date.now();
-  return browserWakeConnected() && [...imageExportBrowsers.values()].some(at => now - at < OPENING_CUSTODY_MS);
+  return browserWakeConnected() && [...imageExportBrowsers.values()].some(at => now - at < CHAT_PRESENCE_MS);
 }
 
 function revealCapable(): boolean {
   const now = Date.now();
-  return [...revealBrowsers.values()].some(at => now - at < OPENING_CUSTODY_MS);
+  return [...revealBrowsers.values()].some(at => now - at < CHAT_PRESENCE_MS);
 }
 
 /** Resolves true once a browser took the chat, false when the caller should open it itself. */
@@ -960,19 +965,12 @@ function takeFollow(browser: string | null): string | null {
 /** How long after it was queued a cancelled first message's empty tab is still offered for closing. */
 const CANCELLED_OPENING_CLOSE_MS = 2 * 60 * 60_000;
 
-function inputHeldElsewhere(input: { id: string; conversationId: string | null }, browser: string | null, chosen = false): boolean {
-  // The chosen built-in browser takes work over from a browser that is not chosen (#1516).
-  if (chosen) { if (browser && !input.conversationId) openingCustody.set(input.id, browser); return false; }
-  if (input.conversationId && chatHolders(input.conversationId).length > 0) return chatHeldElsewhere(input.conversationId, browser);
-  return openingHeldElsewhere(input.id, browser);
-}
 
 let versionWarned = false;
 /** The send-check hold (by attempt) each held message's claim was last logged for. */
 const heldClaimsLogged = new Map<string, number>();
 let latestCompanionDiagnostics: CompanionDiagnostics | null = null;
 /** When this app received that report: the browser's own clock may differ. */
-let latestCompanionDiagnosticsAt = 0;
 let companionDiagnosticsRevision = 0;
 const companionDiagnosticsWaiters = new Set<() => void>();
 
@@ -1200,22 +1198,8 @@ function recordCompanionDiagnostics(value: unknown, browser = ''): void {
   // reports its defaults, and those must not overwrite the choices it is about to get back.
   if (diagnosticObject(value)?.preferencesStored === true) rememberBrowserPreferences(next.preferences);
   latestCompanionDiagnostics = next;
-  latestCompanionDiagnosticsAt = Date.now();
   companionDiagnosticsRevision += 1;
   for (const waiter of companionDiagnosticsWaiters) waiter();
-}
-
-/**
- * The browser side as last known, for the log line of a message no browser picked up (#1878): the
- * wake channel and the ChatGPT tab counts from the extension's latest report, with its age. Never waits.
- */
-export function browserPickupContext(now = Date.now()): string {
-  const wake = `wake channel ${browserWakeConnected() ? 'connected' : 'not connected'}`;
-  const tabs = latestCompanionDiagnostics?.environment?.tabs;
-  if (!tabs) return `${wake}; no tab report from the browser yet`;
-  const age = Math.max(0, Math.round((now - latestCompanionDiagnosticsAt) / 1000));
-  return `${wake}; ChatGPT tabs ${tabs.open} open, ${tabs.discarded} discarded, ${tabs.frozen} frozen, ${tabs.loading} loading, ` +
-    `${tabs.inBackgroundWindow} in the background window, reported ${age} s ago`;
 }
 
 /** Ask the companion for a fresh popup-equivalent snapshot, but keep a bounded wait. */
@@ -1244,7 +1228,6 @@ export function companionDiagnostics(): Promise<CompanionDiagnostics | null> {
 
 function clearCompanionDiagnostics(): void {
   latestCompanionDiagnostics = null;
-  latestCompanionDiagnosticsAt = 0;
   companionDiagnosticsRevision++;
   for (const waiter of companionDiagnosticsWaiters) waiter();
 }
@@ -1274,6 +1257,7 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     ...versionStatus(),
     externalExtension: externalExtensionStatus(),
     cosExtension: { present: cosExtensionPresent() },
+    selectedBrowser: selectedBrowserState(),
     automaticPauseUntil: chatsAtOnceStatus().pauseUntil
   };
 }
@@ -1715,7 +1699,7 @@ function json(res: http.ServerResponse, status: number, body: unknown, origin: s
   };
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine';
+    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-family';
     headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
   }
   res.writeHead(status, headers);
@@ -1825,11 +1809,6 @@ function noteExtensionVersion(req: http.IncomingMessage): void {
   const version = req.headers['x-extension-version'];
   const protocol = extensionProtocol(req);
   const stamp = extensionBuildOf(req);
-  if (stamp) {
-    extensionBuildSeenAt.delete(stamp);
-    extensionBuildSeenAt.set(stamp, Date.now());
-    if (extensionBuildSeenAt.size > 16) extensionBuildSeenAt.delete(extensionBuildSeenAt.keys().next().value!);
-  }
   if (typeof version !== 'string') return warnProtocol(protocol);
   const externalChanged = req.headers['x-extension-host'] === 'browser' && externalExtension?.version !== version.slice(0, 32) && !keepsExternalRecord(req);
   if (externalChanged) externalExtension = { version: version.slice(0, 32), seenAt: null };
@@ -2845,7 +2824,7 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   // Goal or Loop on when Stop was pressed counts, also when the Stop's own path already turned it off
   // before it found the turn gone (CodeRabbit on #2066).
   const armed = goalArmedFor(id) || (!!before && before.automation !== 'off');
-  await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`);
+  await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`, id);
   if (armed) ended.push('Goal or Loop');
   if (continuationForSession(sessionId)) {
     if (await cancelResumeNow(sessionId)) ended.push('a pending Compact & Resume');
@@ -2873,8 +2852,9 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
 }
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
-  options: { rotation?: boolean; from?: string } = {}): Promise<SessionControlsView> {
+  options: { rotation?: boolean; from?: string; expectedConversationId?: string } = {}): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (options.expectedConversationId !== undefined && id !== options.expectedConversationId) throw new Error('active_turn_changed');
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
     if (latest?.conversationId !== id || latest.activeTurnId !== expectedTurnId || !expectedTurnId ||
@@ -2899,7 +2879,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
       logInfo(`turn rotation: ${id} — the person stopped turn ${expectedTurnId}; the fresh turn the app was starting is cancelled`);
       if (!cleared) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
     }
-    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`);
+    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`, id);
     await assertCurrent();
     if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId); await assertCurrent(); }
   }
@@ -2957,6 +2937,22 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   }
   return sessionControlsFor(sessionId);
 }
+/** Person-initiated Stop has one owner, including the race where the named answer ends first.
+ * A stale target never authorizes a provider Stop of a replacement turn or chat.
+ */
+export async function requestUserStop(sessionId: string, turnId: string, expectedConversationId?: string, from = 'the app'):
+  Promise<{ kind: 'requested'; controls: SessionControlsView } | { kind: 'ended'; ended: boolean; resumeGoesOn: boolean }> {
+  const id = expectedConversationId ?? await controlledConversation(sessionId);
+  const found = await sessionControlsFor(sessionId).catch(() => null);
+  const before = { conversationId: id, automation: found?.conversationId === id ? found.automation : 'off' as const };
+  try {
+    return { kind: 'requested', controls: await stopSessionTurn(sessionId, turnId, { from, expectedConversationId: id }) };
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== 'active_turn_changed') throw error;
+    return { kind: 'ended', ...await endOwnWorkAfterStop(sessionId, turnId, before, from) };
+  }
+}
+
 async function stopCommandCurrent(spec: Extract<CommandSpec, { type: 'stop' }>): Promise<boolean> {
   const session = await getSession(spec.sessionId);
   return Boolean(session?.conversationId === spec.conversationId && session.activeTurnId === spec.turnId &&
@@ -2991,7 +2987,7 @@ function activateConversationGoalReply(id: string, active: boolean): Promise<boo
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
 async function saveConversationObjective(id: string, text: string, named: 'goal' | 'loop' | null,
-  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page') {
+  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page', settings?: { enabled: boolean; afterTurn?: boolean }) {
   await assertCurrent();
   if (goalWorkerChat(id)) throw new Error('goal_worker_chat');
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
@@ -2999,10 +2995,10 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   let chatSwitch: { enabled: boolean; mode: 'goal' | 'loop' } | null = null;
   if (named) {
     const held = goalSwitchFor(id);
-    const on = text.trim().length > 0;
+    const on = settings?.enabled ?? (text.trim().length > 0);
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`); }
+    try { chatSwitch = await setGoalSwitchNow(id, which, on, settings?.afterTurn, `${from} (objective saved)`); }
     catch { throw new Error('goal_switch_not_durable'); }
   }
   await assertCurrent();
@@ -3032,8 +3028,9 @@ export function onSessionAutomationChange(listener: (sessionId: string, on: bool
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
-  from?: string): Promise<SessionControlsView> {
+  from?: string, expectedConversationId?: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (expectedConversationId !== undefined && id !== expectedConversationId) throw new Error('conversation_changed');
   if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
@@ -3050,6 +3047,25 @@ export async function setSessionAutomation(sessionId: string, automation: Sessio
   for (const listener of automationListeners) { try { listener(sessionId, automation !== 'off', from); } catch { /* a listener never fails a switch */ } }
   return sessionControlsFor(sessionId);
 }
+/** A local control caller uses the existing chat-owned switch, objective and reply ticket. */
+export async function setSessionGoalSettings(sessionId: string, expectedConversationId: string,
+  automation: SessionControlsView['automation'], objective?: string, afterTurn?: boolean): Promise<SessionControlsView> {
+  const id = await controlledConversation(sessionId);
+  const assertCurrent = async () => {
+    if (id !== expectedConversationId || await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  };
+  await assertCurrent();
+  if (objective === undefined) return setSessionAutomation(sessionId, automation, afterTurn, 'the control API', id);
+  if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
+  const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
+  await saveConversationObjective(id, objective, mode, assertCurrent, 'the control API', { enabled: automation !== 'off', afterTurn });
+  if (!loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
+  for (const listener of automationListeners) { try { listener(sessionId, automation !== 'off', 'the control API'); } catch { } }
+  const controls = await sessionControlsFor(sessionId);
+  if (controls.conversationId !== id) throw new Error('conversation_changed');
+  return controls;
+}
+
 /** One ticket publication boundary shared by browser and app controls. */
 async function fileCompactionTicket(sessionId: string, id: string, automatic = false) {
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
@@ -3216,7 +3232,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-family',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -3343,6 +3359,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // consume the browser's shared budget before failing origin/authentication.
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
   if (noteBrowserSeen(req)) changed();
+  // Only a compatible authenticated peer can establish a current-build sighting.
+  // Announcements from incompatible workers remain diagnostics, never routing evidence.
+  const authenticatedBuild = extensionBuildOf(req);
+  if (authenticatedBuild) {
+    extensionBuildSeenAt.delete(authenticatedBuild);
+    extensionBuildSeenAt.set(authenticatedBuild, Date.now());
+    if (extensionBuildSeenAt.size > 16) extensionBuildSeenAt.delete(extensionBuildSeenAt.keys().next().value!);
+  }
 
   // Only an explicit login operation accepts a session. Never put cookies in diagnostics,
   // command journals, status snapshots, recorder events or HTTP error descriptions.
@@ -3539,6 +3563,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     let stalledConversations: string[] = [];
     let revealRequested = false;
     let imageExportRequested = false;
+    let signedIn: boolean | null = null;
+    let chatgptAccess: boolean | null = null;
     if (req.method === 'POST') {
       const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
       if (!Array.isArray(body?.openConversations) || body.openConversations.length > 10_000 || body.openConversations.some(id => !conversationId(id))) {
@@ -3553,6 +3579,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       noteExtensionUpdateHold(body.updateHold, browserOf(req));
       revealRequested = body.canReveal === true;
       imageExportRequested = body.canExportImages === true;
+      signedIn = typeof body.chatGptSignedIn === 'boolean' ? body.chatGptSignedIn : null;
+      chatgptAccess = typeof body.chatgptAccess === 'boolean' ? body.chatgptAccess : null;
       if (req.headers['x-extension-host'] === 'browser' && externalExtension?.browserId !== undefined &&
           externalExtension.browserId === browserOf(req)) {
         // Whether this browser may open chatgpt.com at all; older extensions say nothing (unknown).
@@ -3593,8 +3621,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const revival = revivals[0] ?? null;
     const inputRows = await listInputs();
     const browser = browserOf(req);
-    if (browser) browserSeenAt.set(browser, Date.now());
-    if (browser && req.method === 'POST') browserChats.set(browser, openSet);
     const canReveal = req.method === 'POST' && revealRequested;
     if (canReveal) revealBrowsers.set(browser ?? '', Date.now());
     const follow = canReveal ? takeFollow(browser) : null;
@@ -3607,9 +3633,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // then refused their pages (VM, 2026-10-19).
     const refusedAsStale = staleCompanion(req);
     const takesWork = !otherBrowser && !refusedAsStale;
-    const pendingInputs = otherBrowser ? [] : await pendingBrowserInputs();
-    const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
-    for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
+    const reloading = extensionReloading(req);
+    const family = openingBrowserFamily(req);
+    const canOpen = !refusedAsStale && !reloading && signedIn !== false && chatgptAccess !== false;
+    if (browser && req.method === 'POST') browserMaintenance.set(browser, { family, at: Date.now(), chats: openSet, canOpen, signedIn, chatgptAccess,
+      build: extensionBuildOf(req), protocol: extensionProtocol(req) });
+    // Read-only status requests and incompatible companions cannot elect openings.
+    const pendingInputs = req.method === 'POST' && !refusedAsStale && !reloading
+      ? await pendingBrowserInputs({
+        browser, mayOpen: canOpen && family === (getConfig().ui.chatBrowser ?? 'chrome'),
+        replaceUnavailable: prior => {
+          const observation = browserMaintenance.get(prior);
+          // Freshness here is the existing companion observation contract,
+          // not an input deadline. Input remains pending if nobody can take it.
+          return !observation || observation.family !== family || !observation.canOpen ||
+            Date.now() - observation.at >= CHAT_PRESENCE_MS;
+        },
+        accepts: (conversationId, directTurn) => !conversationId ||
+          (!otherBrowser && (!!directTurn || runningToolCalls(conversationId) === 0) &&
+            !tunnelRouteSettling() && (chosenBuiltIn || !chatHeldElsewhere(conversationId, browser)))
+      }) : [];
     return json(
       res,
       200,
@@ -3630,11 +3673,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // The ones being sent right now (handed to a browser), not those that only wait in the queue:
         // only these hold the extension's self-update (a blocked chat can keep a queued one for hours).
         inputSendingIds: inputRows.filter(inBrowserDelivery).map(row => row.id),
+        // Receipt custody is not another send offer. The owning companion can
+        // positively report that the original tab of a spent Send is gone.
+        inputReceiptClaims: browser && !refusedAsStale ? inputRows.filter(row =>
+          row.deliveryBrowser === browser && row.state === 'browser' && row.owner &&
+          row.sendAuthorizedAt !== undefined && row.deliveredAt === undefined &&
+          !row.purpose && !row.lifetime && !row.branch)
+          .map(row => ({ id: row.id, conversationId: row.conversationId, claimOwner: row.owner })) : [],
         // A message for the running turn goes in while a call runs: ChatGPT keeps that call's result (#1231).
         // An existing chat waits out a new tunnel-client's takeover, or its next call waits ~2 min (#1220).
-        inputs: [...pendingInputs.filter(input => !refusedAsStale && (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
-            (!input.conversationId || !tunnelRouteSettling()) &&
-            !inputHeldElsewhere(input, browser, chosenBuiltIn)),
+        inputs: [...pendingInputs,
           ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
             // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
             // marker; its chat is the only way a later close pass can find that tab again.
@@ -3749,22 +3797,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (route === '/input/opening-unavailable' && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) ||
-        !Number.isSafeInteger(body.tab) || (body.tab as number) < 0 || !['ready', 'preparing'].includes(String(body.stage)))
+        !Number.isSafeInteger(body.tab) || (body.tab as number) < 0 || !['ready', 'preparing'].includes(String(body.stage)) ||
+        (body.claimOwner !== undefined && (typeof body.claimOwner !== 'string' ||
+          body.claimOwner.length > 160 || !body.claimOwner.startsWith(String(body.tab) + ':'))) ||
+        (body.conversationId !== undefined && body.conversationId !== null &&
+          (typeof body.conversationId !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.conversationId))))
       return json(res, 400, { error: 'invalid_opening_report' }, origin);
     const browser = browserOf(req);
-    const ownsOpening = () => openingCustody.get(body.id as string) === browser && !staleCompanion(req) && !notChosenBrowser(req);
-    if (!browser || !ownsOpening())
+    const ownsOpening = (row: { deliveryBrowser?: string }) => !!browser && row.deliveryBrowser === browser && !staleCompanion(req);
+    const entry = (await listInputs()).find(row => row.id === body.id);
+    if (!entry || !ownsOpening(entry))
       return json(res, 409, { error: 'opening_not_owned' }, origin);
-    // A lost tab before anything reached it gets a fresh one (the extension forgets the old election);
-    // after two, the message fails with Retry as before.
-    // The tab as this browser numbers it: another browser's tab 7 is another tab (CodeRabbit on #1980).
-    const outcome = await lostBrowserOpening(body.id, ownsOpening, `${browser}:${body.tab as number}`);
-    return json(res, 200, { ok: outcome !== 'kept', ...(outcome === 'reopen' ? { reopen: true } : {}) }, origin);
+    // An absent tab can release preparation, or end an authorized receipt wait
+    // without replay. Only the former grants another opening.
+    const outcome = await reconcileBrowserPlacement(body.id, ownsOpening, typeof body.conversationId === 'string' ? body.conversationId : null, typeof body.claimOwner === 'string' ? body.claimOwner : undefined);
+    return json(res, 200, { ok: !!outcome, ...(outcome === 'reopen' ? { reopen: true } : {}) }, origin);
   }
   if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment'].includes(route) && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
+    }
+    // Every native receipt for an elected opening must come from that same paired instance.
+    // This also prevents another profile with the same tab/document owner string from binding it.
+    const elected = (await listInputs()).find(row => row.id === body.id)?.deliveryBrowser;
+    if (elected && elected !== browserOf(req)) {
+      return route === '/input/claim'
+        ? json(res, 200, body.authorize === true ? { ok: false } : { input: null }, origin)
+        : json(res, 409, { error: 'input_not_owned' }, origin);
     }
     if (route === '/input/attachment') {
       const rows = await listInputs();
@@ -3842,7 +3902,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (deferred) changed();
       return json(res, 200, { ok: deferred }, origin);
     }
-    if (body.authorize === true) return json(res, 200, { ok: await authorizeBrowserInput(body.id, body.owner, target) }, origin);
+    if (body.authorize === true) return json(res, 200, { ok: await authorizeBrowserInput(body.id, body.owner, target, browserOf(req)) }, origin);
     // A message for the running turn may go in while a call runs, exactly as /status offers it;
     // claimBrowserInput still requires that same turn. Everything else waits for the call.
     if (target && runningToolCalls(target) > 0 &&
@@ -3850,13 +3910,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { input: null }, origin);
     // As /status: an existing chat waits until a new tunnel-client has taken over its route (#1220).
     if (target && tunnelRouteSettling()) return json(res, 200, { input: null }, origin);
-    if (staleCompanion(req) || notChosenBrowser(req)) return json(res, 200, { input: null }, origin);
+    if (staleCompanion(req) || (target && notChosenBrowser(req))) return json(res, 200, { input: null }, origin);
     if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
     // From here this claim may take a message: the extension update waits until it has answered,
     // however it ends (an early answer, a thrown error, a page that went away) (CodeRabbit on #1901).
     claimsInProgress++;
     try {
-      if (!target && !chosenBuiltInBrowser(req) && openingHeldElsewhere(body.id, browserOf(req))) return json(res, 200, { input: null }, origin);
       // A new chat of a project with a native ChatGPT Project is claimed only from that Project's
       // own page, which the page names; the root or another Project is never its destination.
       if (!target) {
@@ -3894,7 +3953,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
-      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true);
+      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true, browserOf(req),
+        openingBrowserFamily(req) === (getConfig().ui.chatBrowser ?? 'chrome'));
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
@@ -7024,12 +7084,8 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   staleSwarmTimer = setInterval(() => {
     noteRecoverySweepTick(Date.now());
     void runStaleSwarmSweep().catch((err: Error) => logWarn(`stale swarm sweep failed: ${err.message}`));
-    void retryUnclaimedBrowserInputs().catch((err: Error) => logWarn(`unclaimed browser input recovery failed: ${err.message}`));
   }, STALE_SWARM_SWEEP_MS);
   staleSwarmTimer.unref?.();
-  // A failed pickup can predate bridge startup. Run one pass now as well as on the
-  // maintenance cadence; retryUnclaimedInput owns the exact same-row safety checks.
-  void retryUnclaimedBrowserInputs().catch((err: Error) => logWarn(`unclaimed browser input recovery failed: ${err.message}`));
   // The recorder decides when a call is Unattributed; this owns what that is worth.
   setCallAttributionListener(noteCallAttribution);
   // Restored obligations get their first pickup grace from serving startup,
@@ -7045,39 +7101,6 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   logInfo(`bridge listening on 127.0.0.1:${actual}`);
   changed();
   return actual;
-}
-
-let unclaimedInputSweep: Promise<void> | null = null;
-/** Recover only a fresh, confirmed pre-Send browser pickup timeout; never recreate a prompt. */
-function retryUnclaimedBrowserInputs(): Promise<void> {
-  if (unclaimedInputSweep) return unclaimedInputSweep;
-  const pass = (async () => {
-    const inputs = await listInputs();
-    for (const row of inputs) {
-      if (row.state !== 'failed' || row.error !== 'Not sent: the browser did not pick up this message within 60 seconds.' ||
-          !row.sessionId || !row.conversationId || !recoveryInputAllowed(row.sessionId, row.conversationId)) continue;
-      const retried = await retryUnclaimedInput(row.id);
-      if (!retried) continue;
-      logInfo(`recovery monitor: requeued the same never-authorized browser input ${row.id}`);
-      const stillOwned = async (): Promise<boolean> => {
-        if (!bridgeDesiredRunning || !server || !recoveryInputAllowed(row.sessionId!, row.conversationId!)) return false;
-        const [latestRows, session] = await Promise.all([listInputs(), getSession(row.sessionId!)]);
-        const latest = latestRows.find(entry => entry.id === row.id);
-        return !!session && session.conversationId === row.conversationId && latest?.state === 'queued' &&
-          latest.pickupRetryCount === 1 && latest.sendAuthorizedAt === undefined && latest.deliveredAt === undefined;
-      };
-      try {
-        await wakeBrowserUrl(`https://chatgpt.com/c/${encodeURIComponent(row.conversationId)}`, false,
-          getConfig().ui.backgroundChats === true, { current: stillOwned });
-      } catch (error) {
-        logWarn(`recovered browser input ${row.id} remains queued because its chat could not be opened: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  })();
-  unclaimedInputSweep = pass;
-  const clear = () => { if (unclaimedInputSweep === pass) unclaimedInputSweep = null; };
-  void pass.then(clear, clear);
-  return pass;
 }
 
 function drainBridgeListener(instance: http.Server): Promise<void> {
@@ -13471,13 +13494,11 @@ export function resetBridgeForTests(): void {
   browserLaunchTimer = null;
   lastBrowserLaunchAt = 0;
   lastSeenAt = null;
-  browserSeenAt.clear();
-  browserChats.clear();
+  browserMaintenance.clear();
   revealBrowsers.clear();
   imageExportBrowsers.clear();
   for (const entry of pendingReveals.splice(0)) entry.settle(false);
   pendingFollow = null;
-  openingCustody.clear();
   extensionVersions.clear();
   externalExtension = null;
   cosExtensionSeenAt = null;

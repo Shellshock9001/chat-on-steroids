@@ -14,11 +14,13 @@ export const CONTROL_API_ROUTES = [
   '/v1/status',
   '/v1/sessions',
   '/v1/sessions/{id}',
+  '/v1/sessions/{id}/automation',
   '/v1/sessions/{id}/events',
   '/v1/sessions/{id}/events/stream',
   '/v1/inputs',
   '/v1/inputs/{id}',
   '/v1/inputs/{id}/answer',
+  '/v1/inputs/{id}/images/{position}',
   '/v1/agents',
   '/v1/workers/{ownerId}',
   '/v1/workers/{ownerId}/reports',
@@ -32,7 +34,17 @@ export const CONTROL_API_ROUTES = [
  */
 export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/sessions/{id}/stop'] as const;
+  'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] as const;
+
+export interface ControlApiAutomation {
+  sessionId: string;
+  conversationId: string;
+  automation: 'off' | 'goal' | 'loop';
+  objectiveDigest: string;
+  loopAfterTurn: boolean;
+  goalStage: string | null;
+  live: ControlApiLive;
+}
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -91,6 +103,8 @@ export interface ControlApiStatus {
     lastSeenAt: number | null;
     extensionVersion: string | null;
     error: string | null;
+    selectedBrowser?: { family: string; present: boolean; acceptsOpenings: boolean; lastSeenAt: number | null;
+      signedIn: boolean | null; chatgptAccess: boolean | null };
   };
   plugins: Array<{ id: string; name: string; enabled: boolean; status: string; enabledTools: number; error: string | null }>;
   update: { current: string; latest: string | null; stage: string; error: string | null; checkedAt: number | null };
@@ -307,6 +321,8 @@ export interface ControlApiInput {
    * `pending`: not yet handed out.
    */
   delivery: 'sent' | 'not_sent' | 'unconfirmed' | 'pending';
+  /** A terminal no-send that the native outbox will not automatically requeue. */
+  deliveryFinal?: boolean;
   mode: string;
   transportIntent: string | null;
   /** Filed by the app itself, such as a recovery pickup, rather than sent by a person or agent. */
@@ -315,6 +331,8 @@ export interface ControlApiInput {
   createdAt: number;
   dueAt: number;
   offeredAt: number | null;
+  /** Durable pre-claim assignment of a new chat; true does not mean Send happened. */
+  openingAssigned?: boolean;
   deliveredAt: number | null;
   sendAuthorizedAt: number | null;
   requiresAuthorization: boolean;
@@ -404,5 +422,7 @@ export interface ControlApiStopResult {
    * The chat right after the request. `stopPending` is true until the browser presses Stop or the
    * request expires; only the recorded `turn_end` proves the answer ended.
    */
-  live: ControlApiLive;
+  providerStopRequested: boolean;
+  automaticWorkEnded: boolean;
+  live: ControlApiLive | null;
 }

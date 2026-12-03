@@ -8,13 +8,14 @@
  *   node scripts/firefox-update-manifest.mjs <signed.xpi> <version> <out.json>
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 export const FIREFOX_ADDON_ID = 'companion@chatonsteroids.app';
 export const FIREFOX_XPI = 'Chat-On-Steroids-Firefox.xpi';
 export const FIREFOX_UPDATES = 'firefox-updates.json';
-const RELEASES = 'https://github.com/totec448-spec/chat-on-steroids/releases';
+export const RELEASES = `https://github.com/${JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).releaseRepository}/releases`;
 export const FIREFOX_UPDATE_URL = `${RELEASES}/latest/download/${FIREFOX_UPDATES}`;
 
 export function firefoxUpdateManifest({ version, sha256 }) {

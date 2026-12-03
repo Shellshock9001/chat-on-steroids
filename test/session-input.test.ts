@@ -8,7 +8,7 @@ import { flushDurable, initDurableStore, readDurable, resetDurableForTests, writ
 import {
   fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
-  authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
+  authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy,
   noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
@@ -160,8 +160,8 @@ describe('durable user input ownership', () => {
   it.each([
     ['held for Setup', 'Message queued. Finish Setup to send: Enter a tunnel ID that looks like tunnel_ followed by 32 hex characters.', 'queued'],
     ['held after a failed browser start', 'Message queued. Browser startup failed: Chrome refused startup', 'queued'],
-    ['simply never picked up', null, 'failed']
-  ] as const)('applies the 60-second browser pickup deadline only to a message the app is not holding (%s)', async (_case, held, state) => {
+    ['simply never picked up', null, 'queued']
+  ] as const)('preserves an unclaimed input regardless of elapsed time or app hold (%s)', async (_case, held, state) => {
     // Seen on Windows without Setup: the follow-up said "Message queued. Finish Setup to send" and
     // a minute later failed as "the browser did not pick up this message", losing the queue entry
     // and naming the wrong cause.
@@ -174,7 +174,7 @@ describe('durable user input ownership', () => {
     const after = (await listInputs()).find(entry => entry.id === row.id);
     expect(after?.state).toBe(state);
     if (held) expect(after?.error).toBe(held);
-    else expect(after?.error).toContain('did not pick up this message');
+    else expect(after?.error).toBeUndefined();
   });
   // 2026-11-03 (Mac): the person's Continue reached the page, which held it back because ChatGPT was
   // still answering; a minute later it failed as "the browser did not pick up this message".
@@ -189,10 +189,10 @@ describe('durable user input ownership', () => {
       expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued',
         pageHold: { reason: 'still-answering', at: now } });
     }
-    // Once no page has held it for a minute, the browser really did not take it.
+    // A stale hold does not make an accepted request terminal. Explicit cancellation does.
     now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect(await cancelInput(row.id)).toBe(true);
     // A finished row is never marked held again.
     expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBeNull();
   });
@@ -225,7 +225,7 @@ describe('durable user input ownership', () => {
     info.mockRestore();
   });
 
-  it('counts an old chat\'s hold for nothing once the message goes to another chat (CodeRabbit on #2054)', async () => {
+  it('does not accept an old chat\'s hold as delivery authority once the message moves', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       binding.finishEnabled = false;
@@ -233,15 +233,16 @@ describe('durable user input ownership', () => {
       vi.setSystemTime(Date.now() + 50_000);
       expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBe('new');
       binding.conversationId = 'conversation-moved';
-      // 61 s after it was queued, 11 s after A's hold: A's hold no longer keeps it.
+      // The old page cannot claim the moved input, even though it stays queued.
       vi.setSystemTime(Date.now() + 11_000);
-      expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('failed');
+      expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
+      expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBeNull();
     } finally { vi.useRealTimers(); }
   });
   it.each([
     ['turn-held', 'new', 'queued'], ['tool-running', 'new', 'queued'],
-    // A page with no usable message box, or one that moved on, will not send it by waiting: the minute still applies.
-    ['no-composer', null, 'failed'], ['page-moved', null, 'failed']
+    // Invalid hold observations never establish custody or a terminal failure.
+    ['no-composer', null, 'queued'], ['page-moved', null, 'queued']
   ] as const)('keeps it only for a page waiting on its own turn (%s)', async (reason, kept, state) => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
@@ -251,56 +252,35 @@ describe('durable user input ownership', () => {
     now += 30_000;
     expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe(state);
   });
-  it('requeues one proven pre-Send browser pickup timeout on the same row, then stops retrying', async () => {
+  it.each([undefined, 'control-api'] as const)('keeps the same unclaimed original deliverable across a long outage and restart (%s)', async via => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    const row = await enqueueInput(input());
+    const row = await enqueueInput(input({ via }));
     expect(row.transportIntent).toBe('browser');
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', pickupFailedAt: now,
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-    now += 120_000;
-    const retried = await retryUnclaimedInput(row.id);
-    expect(retried).toMatchObject({ id: row.id, state: 'queued', pickupRetryCount: 1 });
-    expect(retried).not.toHaveProperty('sendAuthorizedAt');
-    expect(retried).not.toHaveProperty('deliveredAt');
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ id: row.id, state: 'failed', pickupRetryCount: 1 });
-    now += 120_000;
-    expect(await retryUnclaimedInput(row.id)).toBeNull();
+    now += 40 * 60_000;
+    resetInputForTests();
+    const pending = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(pending).toMatchObject({ id: row.id, state: 'queued', text: row.text });
+    expect(deliveryProof(pending)).toBe('pending');
+    expect((await pendingBrowserInputs()).filter(entry => entry.id === row.id)).toHaveLength(1);
+    expect(await claimBrowserInput(row.id, 'resumed-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(row.id, 'resumed-page', binding.conversationId)).toBe(true);
+    expect(await authorizeBrowserInput(row.id, 'resumed-page', binding.conversationId)).toBe(false);
+    expect(await claimBrowserInput(row.id, 'another-page', binding.conversationId, true)).toBeNull();
+    expect(await acknowledgeBrowserInput(row.id, 'resumed-page', binding.conversationId, 'one-delivery')).toBeTruthy();
+    expect((await listInputs()).filter(entry => entry.id === row.id)).toHaveLength(1);
+    expect(deliveryProof((await listInputs()).find(entry => entry.id === row.id)!)).toBe('sent');
   });
-  // #1878: a message no browser picked up became "Not sent" without a log line, so the report showed
-  // only the automatic requeue and nothing about the browser at that moment.
-  it('logs a pickup timeout once, with what the browser side looked like', async () => {
-    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
-      pickupContext: () => 'wake channel connected; ChatGPT tabs 14 open, 3 discarded, 2 loading' });
-    const warn = vi.spyOn(logger, 'logWarn');
-    try {
-      const row = await enqueueInput(input());
-      now += 60_001;
-      await listInputs(); await listInputs();
-      const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes(row.id));
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toMatch(new RegExp(`^input ${row.id}: not sent, no browser picked it up within 60 s \\(wake channel connected; ChatGPT tabs 14 open, 3 discarded, 2 loading; [0-9.]+ GB of [0-9.]+ GB memory free\\)$`));
-    } finally {
-      warn.mockRestore();
-    }
-  });
-  it('does not retry a pickup timeout after the user dismissed its browser chat', async () => {
-    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    const row = await enqueueInput(input());
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-
-    // retryUnclaimedBrowserInputs only opens the chat after retryUnclaimedInput returns a row.
-    // A manual browser dismissal must therefore leave this same row failed and produce no wake.
-    openings.set(sessionId, Object.assign({ id: sessionId, conversationId: binding.conversationId,
-      origin: { kind: binding.origin } }, { browserRecoveryDismissedAt: now }));
-    now += 120_000;
-    expect(await retryUnclaimedInput(row.id)).toBeNull();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed' });
-    expect((await listInputs()).find(entry => entry.id === row.id)).not.toHaveProperty('pickupRetryCount');
+  it('cancels an unclaimed input after a long outage without resurrecting it', async () => {
+    binding.finishEnabled = false;
+    const row = await enqueueInput(input({ via: 'control-api' }));
+    now += 40 * 60_000;
+    expect(await cancelInput(row.id)).toBe(true);
+    resetInputForTests();
+    const cancelled = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(cancelled.state).toBe('cancelled');
+    expect(deliveryProof(cancelled)).toBe('not_sent');
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(false);
+    expect(await claimBrowserInput(row.id, 'late-page', binding.conversationId, true)).toBeNull();
   });
   // 2.1.47 round: a message sent as the person closed the chat's tab expired unclaimed. The page
   // reports the close a moment late, so the message counted as accepted before the departure.
@@ -320,7 +300,7 @@ describe('durable user input ownership', () => {
     now += 2_000;
     expect((await pendingBrowserInputs()).some(row => row.id === run.id)).toBe(false);
   });
-  it('starts the scheduled pickup timeout only after its after-turn boundary becomes eligible', async () => {
+  it('keeps the same scheduled request pending until its boundary and browser are ready', async () => {
     binding.activeTurnId = 'scheduled-busy-turn';
     binding.end = { kind: 'turn_start', outcome: '', turnId: 'scheduled-busy-turn', time: now };
     const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
@@ -336,10 +316,10 @@ describe('durable user input ownership', () => {
     binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'scheduled-busy-turn', time: now };
     expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
     now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
   });
-  it('does not count send-check holds or app downtime in the scheduled pickup timeout and keeps clock writes quiet', async () => {
+  it('keeps accepted scheduled work through a send-check hold and restart without writing pickup clocks', async () => {
     const row = await enqueueInput(input({ scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } }));
     changed.mockClear();
     expect(await holdInputForSendCheck(row.id, 1, 'not yet', true)).toBe(true);
@@ -356,23 +336,13 @@ describe('durable user input ownership', () => {
     expect(changed).not.toHaveBeenCalled();
 
     now += 45_000;
-    const checkpointed = (await listInputs()).find(entry => entry.id === row.id)!;
-    expect(checkpointed.scheduledPickupMs).toBe(45_000);
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
     expect(changed).not.toHaveBeenCalled();
     resetInputForTests();
     now += 60 * 60_000;
-    const afterRestart = (await listInputs()).find(entry => entry.id === row.id)!;
-    expect(afterRestart).toMatchObject({ state: 'queued', scheduledPickupMs: 45_000 });
-    expect(afterRestart.scheduledPickupSince).toBeUndefined();
-    expect(changed).not.toHaveBeenCalled();
-
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
     expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
-    now += 14_999;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', scheduledPickupMs: 59_999 });
-    now += 1;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-    expect(changed).toHaveBeenCalledOnce();
+    expect(changed).not.toHaveBeenCalled();
   });
   it('lets a message typed just before the reported close through its claim and its final send check', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
@@ -383,42 +353,19 @@ describe('durable user input ownership', () => {
     now += 1_000;
     expect(await authorizeBrowserInput(typed.id, 'reopened-page', binding.conversationId)).toBe(true);
   });
-  it('does not requeue a never-claimed input after Automatic Continue is turned off', async () => {
-    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    const row = await enqueueInput(input());
-    now += 60_001;
-    await listInputs();
-    now += 120_000;
-    binding.recoveryAllowed = false;
-    expect(await retryUnclaimedInput(row.id)).toBeNull();
-    const retained = (await listInputs()).find(entry => entry.id === row.id);
-    expect(retained?.state).toBe('failed');
-    expect(retained?.pickupRetryCount).toBeUndefined();
+  it.each([undefined, 'control-api'] as const)('keeps historical terminal pickup failures final after restart (%s)', async via => {
+    binding.finishEnabled = false;
+    const row = await enqueueInput(input({ via }));
+    const error = 'Not sent: the browser did not pick up this message within 60 seconds.';
+    await writeDurableNow('session-input', [{ ...row, state: 'failed', error, pickupFailedAt: now }]);
+    resetInputForTests(); now += 120_000;
+    const retained = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(retained).toMatchObject({ state: 'failed', error });
+    expect(deliveryProof(retained)).toBe('not_sent');
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(false);
+    expect(await claimBrowserInput(row.id, 'late-page', binding.conversationId, true)).toBeNull();
   });
-  it('never auto-retries an authorized or legacy unmarked pickup failure', async () => {
-    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    const authorized = await enqueueInput(input());
-    now += 60_001;
-    await listInputs();
-    const rows = await listInputs();
-    await writeDurableNow('session-input', rows.map(row => row.id === authorized.id
-      ? { ...row, state: 'failed' as const, pickupFailedAt: now - 120_000, sendAuthorizedAt: now - 30_000 }
-      : row));
-    resetInputForTests();
-    now += 120_000;
-    expect(await retryUnclaimedInput(authorized.id)).toBeNull();
-    const legacy = await enqueueInput(input());
-    now += 60_001;
-    await listInputs();
-    const legacyRows = await listInputs();
-    await writeDurableNow('session-input', legacyRows.map(row => row.id === legacy.id
-      ? { ...row, state: 'failed' as const, pickupFailedAt: undefined, error: 'Not sent: the browser did not pick up this message within 60 seconds.' }
-      : row));
-    resetInputForTests();
-    now += 120_000;
-    expect(await retryUnclaimedInput(legacy.id)).toBeNull();
-  });
-  it('gives a released hold its full 60 seconds for the browser to pick it up', async () => {
+  it('keeps a released hold deliverable without a startup deadline', async () => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
     await noteInputStartupError(row.id, 'Message queued. Finish Setup to send: Add a folder before connecting.');
@@ -429,7 +376,8 @@ describe('durable user input ownership', () => {
     expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
     now += 2_000;
     resetInputForTests();
-    expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('failed');
+    expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
   });
   it('marks the person\'s own request for a picture to go out without the Core mention, and nothing else', async () => {
     binding.finishEnabled = false;
@@ -716,10 +664,10 @@ describe('durable user input ownership', () => {
     await flushDurable();
     expect(releaseLines(info)).toEqual([]);
   });
-  it('says a timed-out scheduled claim was released only once the release is saved', async () => {
+  it('says an invalid legacy scheduled claim was released only once the release is saved', async () => {
     const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
     const id = randomUUID();
-    const claim: InputEntry = { ...input({ id, scheduled }), state: 'browser', owner: 'legacy-page', createdAt: now, offeredAt: now,
+    const claim: InputEntry = { ...input({ id, scheduled }), transportIntent: 'tool', state: 'browser', owner: 'legacy-page', createdAt: now, offeredAt: now,
       requiresAuthorization: true, conversationId: binding.conversationId };
     await writeDurableNow('session-input', [claim]);
     resetInputForTests();
@@ -740,7 +688,7 @@ describe('durable user input ownership', () => {
     expect((await listInputs()).find(row => row.id === ordinary.id)?.state).toBe('tool');
     expect((await listInputs()).find(row => row.id === scheduled.id)?.state).toBe('queued');
   });
-  it('repairs only a never-authorized legacy Astra scheduled browser claim after timeout', async () => {
+  it('repairs only a never-authorized legacy Astra scheduled browser claim with an invalid route', async () => {
     const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
     const authorizedSchedule = { scheduleId: randomUUID(), dueAt: now, late: false };
     const id = randomUUID();
@@ -762,7 +710,7 @@ describe('durable user input ownership', () => {
     const info = vi.spyOn(logger, 'logInfo');
 
     const rows = await listInputs();
-    expect(info.mock.calls.map(args => String(args[0]))).toContain(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
+    expect(info.mock.calls.map(args => String(args[0]))).toContain(`input ${id}: scheduled claim released: its legacy browser route is invalid; it queues again`);
     const repaired = rows.find(row => row.id === id)!;
     expect(repaired).toMatchObject({ id, state: 'queued', mode: 'after-turn', transportIntent: 'browser', scheduled,
       queuedTurn: { conversationId: binding.conversationId, turnId: 'legacy-turn' } });
@@ -828,7 +776,7 @@ describe('durable user input ownership', () => {
   });
   // #1402: turns past ~35 minutes break; a native send into the running turn ends it as interrupted
   // and continues in a fresh one, a command in flight keeping its result (measured 2026-10-09).
-  it('does not count time held by the send check against the 60-second browser pickup deadline (CodeRabbit)', async () => {
+  it('keeps a valid queued rotation after a send-check hold until delivery or invalidation', async () => {
     binding.model = 'gpt-5.6-sol'; binding.activeTurnId = 'plain-turn';
     binding.end = { kind: 'turn_start', outcome: '', turnId: 'plain-turn', time: 900 };
     const row = await fileRotationInput(sessionId, 'plain-turn');
@@ -840,12 +788,11 @@ describe('durable user input ownership', () => {
     expect(await holdInputForSendCheck(row!.id, 2, 'not now', true)).toBe(true);
     now += 25_000;
     expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'queued' });
-    // Released at 110 s: the browser gets its full minute from there, and no more.
+    // Released at 110 s: the original queued rotation remains pending.
     now += 5_000 + 59_000;
     expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'queued' });
     now += 2_000;
-    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'queued' });
   });
 
   it('files one rotation into the running turn as an automatic message, only when nothing else waits', async () => {
@@ -1286,14 +1233,23 @@ describe('durable user input ownership', () => {
     resetInputForTests(); await listInputs();
     expect(noteChatOrigin).not.toHaveBeenCalled();
   });
-  it('expires pre-send preparation without images within one minute and revokes a late document', async () => {
+  it('retains preparation and uncertain authorization across long waits and restart', async () => {
     const row = await enqueueInput(input({ sessionId: null }));
     await claimBrowserInput(row.id, 'page', null, true);
-    now += 60000;
-    expect((await listInputs())[0]).toMatchObject({ state: 'cancelled', error: expect.stringContaining('Not sent') });
+    now += 24 * 60 * 60_000;
+    resetInputForTests();
+    expect((await listInputs())[0]).toMatchObject({ id: row.id, state: 'browser', owner: 'page' });
+    expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: null }]);
+    expect(await claimBrowserInput(row.id, 'replacement', null, true)).not.toBeNull();
     expect(await authorizeBrowserInput(row.id, 'page', null)).toBe(false);
+    expect(await authorizeBrowserInput(row.id, 'replacement', null)).toBe(true);
+    now += 24 * 60 * 60_000;
+    resetInputForTests();
+    expect(deliveryProof((await listInputs())[0]!)).toBe('unconfirmed');
+    expect((await listInputs())[0]).toMatchObject({ state: 'browser', owner: 'replacement' });
     expect(await pendingBrowserInputs()).toEqual([]);
-    await expect(enqueueInput(input())).resolves.toMatchObject({ state: 'queued' });
+    expect(await claimBrowserInput(row.id, 'another', null, true)).toBeNull();
+    expect(await acknowledgeBrowserInput(row.id, 'replacement', binding.conversationId, 'one-receipt')).toBe(true);
   });
   it('keeps temporary planner text and answer out of durable storage and accepts an exact id-less receipt', async () => {
     const controller = new AbortController();
@@ -1671,6 +1627,83 @@ describe('durable user input ownership', () => {
     now = 5000;
     expect((await offerToolInput(sessionId, binding.conversationId, 'after-restart', 4000))[0]?.text).toBe(row.text);
     expect((await listInputs())[0]).toMatchObject({ id: row.id, state: 'tool' });
+  });
+  it('retires an explicitly selected tool handoff without inventing no-send proof or reoffering after restart', async () => {
+    const row = await enqueueInput(input());
+    await offerToolInput(sessionId, binding.conversationId, 'original-request', 0);
+    expect(await cancelInput(row.id, 'exact-pending')).toBe(false);
+    expect(await cancelInput(row.id)).toBe(true);
+    const retired = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(retired).toMatchObject({ state: 'cancelled', retiredToolHandoff: true, cancelledByUser: true, owner: 'original-request', offeredAt: now });
+    expect(deliveryProof(retired)).toBe('unconfirmed');
+    resetInputForTests();
+    now += 1000;
+    expect(await offerToolInput(sessionId, binding.conversationId, 'fresh-request', now)).toEqual([]);
+    expect(deliveryProof((await listInputs()).find(entry => entry.id === row.id)!)).toBe('unconfirmed');
+  });
+  it('withdraws future offers during a running tool call without aborting it or losing the receipt', async () => {
+    const row = await enqueueInput(input());
+    await offerToolInput(sessionId, binding.conversationId, 'original-request', 0);
+    const context: CallContext = { startedAt: now, transportKey: null, agent: null, outcome: null,
+      caller: { conversationId: binding.conversationId, requestId: 'original-request', transportKey: null }, evidence: emptyEvidence() };
+    await trackInFlight(context, async () => {
+      expect(await cancelInput(row.id)).toBe(true);
+      const cancelled = (await listInputs()).find(e => e.id === row.id)!;
+      expect(cancelled.state).toBe('cancelled');
+      expect(deliveryProof(cancelled)).toBe('unconfirmed');
+      expect(await offerToolInput(sessionId, binding.conversationId, 'overlap', now)).toEqual([]);
+    });
+    now++;
+    await acknowledgeToolInput(sessionId, binding.conversationId, 'later-call', now);
+    const cancelled = (await listInputs()).find(e => e.id === row.id)!;
+    expect(cancelled.state).toBe('cancelled');
+    expect(deliveryProof(cancelled)).toBe('sent');
+    expect(await offerToolInput(sessionId, binding.conversationId, 'later-call', now)).toEqual([]);
+  });
+  it('retires an exact queued record with no-send proof without touching a different input', async () => {
+    const row = await enqueueInput(input());
+    const other = await enqueueInput(input({sessionId: 'session-two'}));
+    expect(await cancelInput(row.id)).toBe(true);
+    const rows = await listInputs();
+    expect(deliveryProof(rows.find(entry => entry.id === row.id)!)).toBe('not_sent');
+    expect(rows.find(entry => entry.id === other.id)?.state).toBe('queued');
+  });
+  it('retires unoffered worker inputs only on positive broker retirement and preserves other conversations', async () => {
+    binding.origin = 'worker';
+    const row = await seedLegacyInput(input());
+    const other = await seedLegacyInput(input({ sessionId: 'session-two' }));
+    // The legacy helper uses the current binding for conversationId; ensure
+    // the unrelated request is actually bound to its own conversation.
+    await writeDurableNow('session-input', (await listInputs()).map(e =>
+      e.id === other.id ? { ...e, conversationId: 'conversation-b' } : e));
+    resetInputForTests();
+    configureInputDelivery({ applyAutomation: automate, changed, workerRetired: () => false });
+    expect((await listInputs()).find(e => e.id === row.id)?.state).toBe('queued');
+    configureInputDelivery({ applyAutomation: automate, changed, workerRetired: id => id === binding.conversationId });
+    const rows = await listInputs();
+    expect(deliveryProof(rows.find(e => e.id === row.id)!)).toBe('not_sent');
+    expect(rows.find(e => e.id === other.id)?.state).toBe('queued');
+    resetInputForTests();
+    configureInputDelivery({ applyAutomation: automate, changed });
+    expect((await listInputs()).find(e => e.id === row.id)?.state).toBe('cancelled');
+  });
+  it('preserves uncertainty for a tool handoff on permanent worker retirement, even after restart', async () => {
+    binding.origin = 'worker';
+    const row = await seedLegacyInput(input());
+    expect(await offerToolInput(sessionId, binding.conversationId, 'worker-request', 0)).toHaveLength(1);
+    configureInputDelivery({ applyAutomation: automate, changed, workerRetired: id => id === binding.conversationId });
+    const retired = (await listInputs()).find(e => e.id === row.id)!;
+    expect(retired).toMatchObject({ state: 'cancelled', retiredToolHandoff: true, owner: 'worker-request' });
+    expect(deliveryProof(retired)).toBe('unconfirmed');
+    resetInputForTests();
+    configureInputDelivery({ applyAutomation: automate, changed });
+    expect(await offerToolInput(sessionId, binding.conversationId, 'later-request', now + 1000)).toEqual([]);
+    expect(deliveryProof((await listInputs()).find(e => e.id === row.id)!)).toBe('unconfirmed');
+  });
+  it('does not retire a non-worker chat merely because its conversation id has a retirement lease', async () => {
+    const row = await enqueueInput(input());
+    configureInputDelivery({ applyAutomation: automate, changed, workerRetired: () => true });
+    expect((await listInputs()).find(e => e.id === row.id)?.state).toBe('queued');
   });
   it('honors due times without letting an after-turn wait block immediate tool input', async () => {
     const later = await seedLegacyInput(input({ dueAt: 2000 }));
@@ -2721,7 +2754,7 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     expect(await pendingBrowserInputs()).toEqual([]);
   });
 
-  it('preserves the file preparation timeout when only the checkpoint has a native attachment', async () => {
+  it('preserves the exact combined file preparation beyond elapsed time', async () => {
     const file = { id: randomUUID(), name: 'shape.stl', mimeType: 'application/octet-stream', size: 42 };
     const { head, correction } = await bundle({}, { attachments: [file] });
     const claim = await claimBrowserInput(correction.id, 'page', binding.conversationId, true);
@@ -2730,7 +2763,8 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     resetInputForTests();
     for (const id of [head.id, correction.id]) expect((await listInputs()).find(row => row.id === id)?.state).toBe('browser');
     now += 600_000;
-    for (const id of [head.id, correction.id]) expect((await listInputs()).find(row => row.id === id)?.state).toBe('cancelled');
+    for (const id of [head.id, correction.id]) expect((await listInputs()).find(row => row.id === id)?.state).toBe('browser');
+    expect(await authorizeBrowserInput(correction.id, 'page', binding.conversationId)).toBe(true);
   });
 
   it.each(['text', 'images'] as const)('sends the correction alone if the optional checkpoint would exceed the %s bound', async kind => {

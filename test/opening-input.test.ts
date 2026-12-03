@@ -6,7 +6,7 @@ import { initConfigPath, defaultConfig, saveConfig } from '../src/main/config.js
 import { initDurableStore, readDurable, writeDurableNow, flushDurable, resetDurableForTests } from '../src/main/durable.js';
 import { initSessionStore, getSession, createSession, findSessionByConversation, listSessions, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
 import { enqueueInput, listInputs, pendingBrowserInputs, claimBrowserInput, authorizeBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject,
-  cancelInput, failBrowserInput, failUnclaimedBrowserOpening, lostBrowserOpening, resetInputForTests, configureInputDelivery, setInputAutomation, type InputArgs, type InputEntry } from '../src/main/session/input.js';
+  cancelInput, failBrowserInput, reconcileBrowserPlacement, resetInputForTests, configureInputDelivery, setInputAutomation, type InputArgs, type InputEntry } from '../src/main/session/input.js';
 import { addProject } from '../src/main/projects.js';
 import { validateNewRoot } from '../src/main/sandbox.js';
 import { isChatTrusted, resetTrustedChatsForTests, setChatTrusted } from '../src/main/session/trusted-chats.js';
@@ -335,24 +335,13 @@ it.each([false, true])('offers only a reviewed new input after a never-claimed o
     projectId = (await addProject(approved, { chatgpt: 'later' })).id;
   }
   const row = await enqueueInput(args({ automation: 'goal', ...(projectId ? { projectId } : {}) }));
-  // Nothing reached the lost tab: a fresh one twice (#1950 follow-up), then Not sent.
-  expect(await lostBrowserOpening(row.id, () => true)).toBe('reopen');
-  expect(await lostBrowserOpening(row.id, () => true)).toBe('reopen');
-  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', openingReopens: 2 });
-  expect(getLog().filter(entry => entry.message.includes(`input ${row.id}: its new chat's tab vanished before anything reached it; opening a fresh one`))).toHaveLength(2);
-  expect(await failUnclaimedBrowserOpening(row.id, () => true)).toBe(true);
-  expect(await failUnclaimedBrowserOpening(row.id, () => true)).toBe(false);
-  expect(getLog().filter(entry => entry.message.includes(`input ${row.id}: not sent; its elected opening tab`))).toHaveLength(1);
-  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-    sessionId: row.sessionId, error: expect.stringContaining('Not sent: the browser tab') });
+  // Repeated observed losses do not expire the original unclaimed input.
+  for (let i = 0; i < 5; i++) expect(await reconcileBrowserPlacement(row.id, () => true, null)).toBe('reopen');
+  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', sessionId: row.sessionId });
   resetInputForTests(); resetSessionStoreForTests(); initSessionStore(directory);
-  expect(await pendingBrowserInputs()).toEqual([]);
-  expect(await claimBrowserInput(row.id, 'late-old-page', null, true)).toBeNull();
+  expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: null }]);
   expect(await acknowledgeBrowserInput(row.id, 'late-old-page', randomUUID(), 'wrong-receipt')).toBe(false);
-  const retry = await enqueueInput(args({ sessionId: row.sessionId, automation: 'goal', ...(projectId ? { projectId } : {}) }));
-  expect(retry.id).not.toBe(row.id);
-  expect(retry).toMatchObject({ opening: true, sessionId: row.sessionId, ...(projectId ? { projectId } : {}) });
-  expect(await pendingBrowserInputs()).toEqual([{ id: retry.id, conversationId: null }]);
+  const retry = row;
   expect(await claimBrowserInput(retry.id, 'reviewed-page', null, true)).not.toBeNull();
   expect(await authorizeBrowserInput(retry.id, 'reviewed-page', null)).toBe(true);
   const conversation = randomUUID();
@@ -374,7 +363,7 @@ it.each(['claimed', 'authorized', 'legacy-offer', 'cancelled', 'bound', 'sent'])
     resetInputForTests();
   }
   const before = await listInputs();
-  expect(await failUnclaimedBrowserOpening(row.id, () => true)).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => true, null)).toBe(false);
   expect(await listInputs()).toEqual(before);
   if (phase === 'authorized') {
     resetInputForTests();
@@ -394,57 +383,47 @@ it('rechecks browser custody after the missing-tab report waits for session meta
     if (id === row.sessionId) owns = false;
     return session;
   });
-  expect(await failUnclaimedBrowserOpening(row.id, () => owns)).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => owns, null)).toBe(false);
   expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
 });
 
-// #1980 saved data: rows from before the field reopen as usual; a damaged count loads and reopens no more.
-it.each([['saved before the count existed', undefined, 'reopen'], ['with a damaged count', 7, 'failed'], ['with a damaged type', 'two', 'failed']] as const)(
-  'loads an opening %s and treats its lost tab accordingly', async (_name, count, outcome) => {
-    const row = await enqueueInput(args());
-    await writeDurableNow('session-input', (await listInputs()).map(entry => {
-      if (entry.id !== row.id) return entry;
-      const { openingReopens: _drop, ...rest } = entry as typeof entry & { openingReopens?: number };
-      return count === undefined ? rest : { ...rest, openingReopens: count };
-    }));
-    resetInputForTests();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
-    expect(await lostBrowserOpening(row.id, () => true)).toBe(outcome);
-  });
-
-// CodeRabbit on #1980: tab ids are per browser session; another browser's tab 7 is another loss.
-it('tells a repeat report from another browser\'s tab with the same number', async () => {
+it('loads historic opening budgets without letting a stale count terminate an unclaimed input', async () => {
   const row = await enqueueInput(args());
-  expect(await lostBrowserOpening(row.id, () => true, 'browser-a:7')).toBe('reopen');
-  expect(await lostBrowserOpening(row.id, () => true, 'browser-a:7')).toBe('reopen');
-  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ openingReopens: 1 });
-  expect(await lostBrowserOpening(row.id, () => true, 'browser-b:7')).toBe('reopen');
-  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ openingReopens: 2, openingReopenedTab: 'browser-b:7' });
-  expect(await lostBrowserOpening(row.id, () => true, 'browser-a:9')).toBe('failed');
+  await writeDurableNow('session-input', (await listInputs()).map(entry => ({ ...entry, openingReopens: 2 })));
+  resetInputForTests();
+  expect(await reconcileBrowserPlacement(row.id, () => true, null)).toBe('reopen');
+  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
 });
 
-it('serializes a missing-tab report with the first claim in either order', async () => {
-  const first = await enqueueInput(args());
-  await writeDurableNow('session-input', (await listInputs()).map(entry => entry.id === first.id ? { ...entry, openingReopens: 2 } : entry));
-  resetInputForTests();
-  const [failed, lateClaim] = await Promise.all([
-    failUnclaimedBrowserOpening(first.id, () => true), claimBrowserInput(first.id, 'late-page', null, true)
-  ]);
-  expect(failed).toBe(true); expect(lateClaim).toBeNull();
-  // With a fresh tab still due, the report reopens; the message stays one, so any one page may still claim it, once.
-  const reopened = await enqueueInput(args());
-  const [outcome, claim] = await Promise.all([lostBrowserOpening(reopened.id, () => true), claimBrowserInput(reopened.id, 'fresh-page', null, true)]);
-  expect(outcome).toBe('reopen'); expect(claim).not.toBeNull();
-  // Send is authorized once, for the page that claimed it.
-  expect(await authorizeBrowserInput(reopened.id, 'fresh-page', null)).toBe(true);
-  expect(await authorizeBrowserInput(reopened.id, 'fresh-page', null)).toBe(false);
+it('reconciles an existing exact conversation and fences the lost preparation owner', async () => {
+  const conversation = randomUUID();
+  const session = await createSession({ conversationId: conversation });
+  const row = await enqueueInput(args({ sessionId: session.id }));
+  expect(await reconcileBrowserPlacement(row.id, () => true, null)).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => true, randomUUID())).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation)).toBe('reopen');
+  expect(await claimBrowserInput(row.id, 'first-page', conversation, true)).not.toBeNull();
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation)).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation, 'wrong-page')).toBe(false);
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation, 'first-page')).toBe('reopen');
+  expect(await authorizeBrowserInput(row.id, 'first-page', conversation)).toBe(false);
+  expect(await claimBrowserInput(row.id, 'second-page', conversation, true)).not.toBeNull();
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation, 'first-page')).toBe(false);
+  expect(await authorizeBrowserInput(row.id, 'second-page', conversation)).toBe(true);
+  expect(await reconcileBrowserPlacement(row.id, () => true, conversation, 'second-page')).toBe('unconfirmed');
+  expect(await claimBrowserInput(row.id, 'third-page', conversation, true)).toBeNull();
+});
+
+it('serializes lost placement with first claim and never reopens after authorization', async () => {
+  const row = await enqueueInput(args());
+  const [placement, claim] = await Promise.all([reconcileBrowserPlacement(row.id, () => true, null), claimBrowserInput(row.id, 'fresh-page', null, true)]);
+  expect(placement).toBe('reopen'); expect(claim).not.toBeNull();
+  expect(await authorizeBrowserInput(row.id, 'fresh-page', null)).toBe(true);
+  expect(await reconcileBrowserPlacement(row.id, () => true, null)).toBe(false);
+  expect(await authorizeBrowserInput(row.id, 'fresh-page', null)).toBe(false);
   const second = await enqueueInput(args());
-  const [claimed, staleReport] = await Promise.all([
-    claimBrowserInput(second.id, 'first-page', null, true), failUnclaimedBrowserOpening(second.id, () => true)
-  ]);
+  const [claimed, staleReport] = await Promise.all([claimBrowserInput(second.id, 'first-page', null, true), reconcileBrowserPlacement(second.id, () => true, null)]);
   expect(claimed).not.toBeNull(); expect(staleReport).toBe(false);
-  expect(await authorizeBrowserInput(second.id, 'first-page', null)).toBe(true);
-  expect(await authorizeBrowserInput(second.id, 'first-page', null)).toBe(false);
 });
 
 it('keeps legacy canonical bytes valid after partial session creation and retry', async () => {

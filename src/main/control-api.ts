@@ -15,7 +15,7 @@ import type { PluginSnapshot } from '../shared/plugins.js';
 import type { BridgeStatus, ConnectionStatus, UpdateStatus } from '../shared/types.js';
 import { bridgeStatus } from './bridge.js';
 import { actionsAllowed, isActionPath, serveAction } from './control-actions.js';
-import { RequestError, serveRead } from './control-reads.js';
+import { AUTOMATION_ROUTE, RequestError, serveRead } from './control-reads.js';
 import { getStatus } from './connection.js';
 import { logInfo, logWarn, redact } from './logger.js';
 import { inFlightMcpRequests, inFlightToolCalls, runningToolCalls, settlingToolCalls } from './mcp/call-context.js';
@@ -392,7 +392,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   // Charged only after authentication, so another local process cannot spend the budget.
   if (rateLimited()) return reply(res, 429, { error: 'rate_limited' });
   if (req.method !== 'GET') {
-    const allow = route === '/v1/inputs' ? 'GET, POST' : isActionPath(route) ? 'POST' : 'GET';
+    const allow = route === '/v1/inputs' || AUTOMATION_ROUTE.test(route) ? 'GET, POST' : isActionPath(route) ? 'POST' : 'GET';
     return reply(res, 405, { error: 'method_not_allowed' }, { allow });
   }
   if (Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined) {
@@ -400,7 +400,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
     return reply(res, 413, { error: 'body_not_allowed' });
   }
   // A cancel path answers to POST only; a GET there is a wrong method, not a missing page.
-  if (isActionPath(route) && route !== '/v1/inputs') return reply(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+  if (isActionPath(route) && route !== '/v1/inputs' && !AUTOMATION_ROUTE.test(route)) return reply(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
 
   const streamed = eventStreamSession(route);
   if (streamed) {
@@ -527,6 +527,7 @@ export function projectStatus(sources: StatusSources): ControlApiStatus {
       present: bridge.present,
       lastSeenAt: bridge.lastSeenAt,
       extensionVersion: bridge.extensionVersion,
+      ...(bridge.selectedBrowser ? { selectedBrowser: bridge.selectedBrowser } : {}),
       error: text(bridge.error)
     },
     plugins: plugins.plugins.map((plugin) => ({

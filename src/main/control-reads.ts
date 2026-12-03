@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type {
   ControlApiAgents,
+  ControlApiAutomation,
   ControlApiEvent,
   ControlApiEvents,
   ControlApiInput,
@@ -27,7 +29,7 @@ import { redactSecretText } from './redaction.js';
 import { deliveryProof, readInputReceipts } from './session/input.js';
 import type { InputEntry } from './session/input.js';
 import { readSession, readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
-import { readEvents, readOverflowText } from './session/store.js';
+import { readEvents, readOverflowText, readAsset, MAX_ASSET_BYTES } from './session/store.js';
 
 /**
  * The read routes of the local control API: sessions, their events, the input outbox, agents
@@ -249,6 +251,31 @@ export function projectLive(controls: SessionControlsView): ControlApiLive {
   };
 }
 
+export function projectAutomation(controls: SessionControlsView): ControlApiAutomation {
+  return {
+    sessionId: controls.sessionId,
+    conversationId: controls.conversationId,
+    automation: controls.automation,
+    objectiveDigest: createHash('sha256').update(controls.objective).digest('hex'),
+    loopAfterTurn: controls.loopAfterTurn === true,
+    goalStage: controls.goalDraft?.stage ?? null,
+    live: projectLive(controls)
+  };
+}
+
+async function sessionAutomation(id: string, params: URLSearchParams): Promise<ControlApiAutomation> {
+  parseQuery(params, {});
+  return heavy(async () => {
+    const before = await readSession(id);
+    if (!before) throw new RequestError(404, 'session_not_found');
+    if (!before.conversationId) throw new RequestError(409, 'no_chat');
+    const controls = await sessionControlsFor(id);
+    if (controls.conversationId !== before.conversationId || (await readSession(id))?.conversationId !== before.conversationId)
+      throw new RequestError(409, 'conversation_changed');
+    return projectAutomation(controls);
+  });
+}
+
 async function sessionDetail(id: string, params: URLSearchParams): Promise<ControlApiSessionDetail> {
   const query = parseQuery(params, { live: z.literal('1').optional() });
   return heavy(async () => {
@@ -433,6 +460,9 @@ export function projectInput(entry: InputEntry): ControlApiInput {
     state: entry.state,
     // What the row proves about delivery, from the one owner of that rule.
     delivery: deliveryProof(entry),
+    // Terminal no-send receipts are final for every origin. Pending inputs
+    // retain their original UUID rather than failing and being resurrected.
+    deliveryFinal: deliveryProof(entry) === 'not_sent',
     mode: entry.mode,
     transportIntent: entry.transportIntent ?? null,
     // Filed by the app itself (a recovery pickup or an automatic follow-up), not typed by anyone.
@@ -442,6 +472,7 @@ export function projectInput(entry: InputEntry): ControlApiInput {
     createdAt: entry.createdAt,
     dueAt: entry.dueAt,
     offeredAt: entry.offeredAt ?? null,
+    openingAssigned: !!entry.opening && !!entry.deliveryBrowser,
     deliveredAt: entry.deliveredAt ?? null,
     sendAuthorizedAt: entry.sendAuthorizedAt ?? null,
     requiresAuthorization: entry.requiresAuthorization === true,
@@ -485,8 +516,10 @@ async function inputById(id: string, params: URLSearchParams): Promise<{ input: 
  * to rewrite its answer to files just because ordinary event previews are cut.
  * Return only an answer belonging to the exact native input and completed turn.
  */
-async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown | undefined> {
-  parseQuery(params, {});
+async function withInputTurn(id: string, project: (context: {
+  entry: InputEntry; sessionId: string; turn: string; interval: SessionEvent[];
+  same: (event: SessionEvent) => boolean;
+}) => Promise<unknown>): Promise<unknown | undefined> {
   const entry = (await readInputReceipts()).find(row => row.id === id && row.purpose !== 'decision');
   if (!entry) return undefined;
   if (entry.state === 'cancelled' || entry.state === 'failed') return { state: entry.state };
@@ -497,7 +530,7 @@ async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown
     const session = await readSession(sessionId);
     if (!session || session.conversationId !== entry.conversationId) return { state: 'pending' };
     const timeline = session.timelineTurns;
-    const events = await readEvents(sessionId, { kinds: ['user_message', 'turn_start', 'assistant_message', 'turn_end'] });
+    const events = await readEvents(sessionId, { kinds: ['user_message', 'turn_start', 'assistant_message', 'turn_end', 'native_image'] });
     const anchor = events.filter(event => event.kind === 'user_message' && event.inputId === id &&
       (!event.conversationId || event.conversationId === entry.conversationId));
     if (anchor.length !== 1) return { state: anchor.length > 1 ? 'ambiguous' : 'pending' };
@@ -514,6 +547,13 @@ async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown
       const id = event.kind === 'assistant_message' ? effectiveFinalTurnId(timeline, event) : event.turnId;
       return !!id && responseTurnId(timeline, id) === turn;
     };
+    return project({ entry, sessionId, turn: turn!, interval, same });
+  });
+}
+
+async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown | undefined> {
+  parseQuery(params, {});
+  return withInputTurn(id, async ({ entry, sessionId, turn, interval, same }) => {
     const ends = interval.filter(event => event.kind === 'turn_end' && same(event));
     const completed = ends.find(event => event.kind === 'turn_end' && event.outcome === 'completed');
     if (!completed)
@@ -536,6 +576,28 @@ async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown
         turnStartedAt: started?.time ?? null,
         turnCompletedAt: completed.time
       } };
+  });
+}
+
+/** Return only the retained raster preview belonging to this admitted input and
+ * exact journal position. Never expose a provider URL or arbitrary asset path.
+ * The bytes are a recorded preview, not a claim to possess the full original. */
+async function inputImage(id: string, position: number, params: URLSearchParams): Promise<unknown | undefined> {
+  parseQuery(params, {});
+  if (!Number.isSafeInteger(position) || position < 1) throw new RequestError(400, 'invalid_position');
+  return withInputTurn(id, async ({ sessionId, turn, interval, same }) => {
+    const event = interval.find(e => e.kind === 'native_image' && e.source === 'extension' && positionOf(e) === position && same(e));
+    if (!event || event.kind !== 'native_image') return undefined;
+    const identity = { inputId: id, turnId: turn, position, revision: event.seq };
+    const asset = event.asset;
+    if (event.previewStatus !== 'available' || !asset) return { ...identity, state: event.previewStatus === 'pending' ? 'pending' : 'unavailable' };
+    if (asset.mimeType !== 'image/webp' || !Number.isSafeInteger(asset.bytes) || asset.bytes < 1 || asset.bytes > MAX_ASSET_BYTES) return { ...identity, state: 'unavailable' };
+    const bytes = await readAsset(sessionId, asset.id, asset.bytes);
+    if (!bytes || bytes.length !== asset.bytes) return { ...identity, state: 'unavailable' };
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (asset.id !== sha256.slice(0, 32) + '.bin' || bytes.subarray(0,4).toString() !== 'RIFF' || bytes.subarray(8,12).toString() !== 'WEBP') return { ...identity, state: 'unavailable' };
+    return { ...identity, state: 'available', rendition: 'preview', mimeType: asset.mimeType,
+      bytes: bytes.length, sha256, width: event.previewWidth, height: event.previewHeight, data: bytes.toString('base64') };
   });
 }
 
@@ -603,9 +665,11 @@ function activityLog(params: URLSearchParams): ControlApiLog {
 
 // ---------------------------------------------------------------- routes
 
+export const AUTOMATION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/automation$/;
 const SESSION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})(\/events)?$/;
 const INPUT_ROUTE = /^\/v1\/inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const INPUT_ANSWER_ROUTE = /^\/v1\/inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/answer$/;
+const INPUT_IMAGE_ROUTE = /^\/v1\/inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/images\/([1-9][0-9]*)$/;
 
 /**
  * Undefined when the path is not one of these routes. Ids are generated lowercase, and a
@@ -615,6 +679,8 @@ const INPUT_ANSWER_ROUTE = /^\/v1\/inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 export async function serveRead(route: string, params: URLSearchParams): Promise<unknown | undefined> {
   if (route === '/v1/sessions') return sessionList(params);
   if (route === '/v1/inputs') return inputs(params);
+  const image = INPUT_IMAGE_ROUTE.exec(route);
+  if (image) return inputImage(image[1]!, Number(image[2]), params);
   const answer = INPUT_ANSWER_ROUTE.exec(route);
   if (answer) return inputAnswer(answer[1]!, params);
   const input = INPUT_ROUTE.exec(route);
@@ -631,6 +697,8 @@ export async function serveRead(route: string, params: URLSearchParams): Promise
     const body: ControlApiModels = { state, observedAt, models: models.map(({ id, label, efforts }) => ({ id, label, efforts: [...efforts] })) };
     return body;
   }
+  const automation = AUTOMATION_ROUTE.exec(route);
+  if (automation) return sessionAutomation(automation[1]!, params);
   const session = SESSION_ROUTE.exec(route);
   if (session) return session[2] ? sessionEvents(session[1]!, params) : sessionDetail(session[1]!, params);
   return undefined;

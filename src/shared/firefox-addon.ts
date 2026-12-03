@@ -7,7 +7,8 @@
  * manifest named in the add-on itself.
  */
 export const FIREFOX_ADDON_ASSET = 'Chat-On-Steroids-Firefox.xpi';
-const RELEASES = 'https://github.com/totec448-spec/chat-on-steroids/releases/download';
+import { RELEASE_ROOT } from './release-origin.js';
+const RELEASES = `${RELEASE_ROOT}/download`;
 
 export function firefoxAddonUrl(version: string): string {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Not a release version');

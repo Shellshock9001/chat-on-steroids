@@ -45,7 +45,7 @@ extraResources:
       - '*/pet.json'
       - '*/atlas.png'
       - '*/animations.json'
-  - from: extension
+  - from: build/extension
     to: extension
     filter:
       - '**/*'

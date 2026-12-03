@@ -3,7 +3,7 @@ import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 const ports = vi.hoisted(() => ({ backgroundChats: false, running: false as boolean | null, connect: vi.fn(), status: { state: 'connected', detail: '' },
   browser: { connected: false, present: false, lastSeenAt: null as number | null }, open: vi.fn(), bridge: vi.fn(), enqueue: vi.fn(), cancel: vi.fn(), note: vi.fn(), rows: [] as InputEntry[], listeners: new Set<() => void>() }));
 vi.mock('../src/main/connection.js', () => ({ connect: ports.connect, getStatus: () => ports.status, onStatusChange: (fn: () => void) => { ports.listeners.add(fn); return () => ports.listeners.delete(fn); } }));
-vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ports.browser, browserWakeConnected: () => ports.browser.connected, startBridge: ports.bridge }));
+vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ({ ...ports.browser, selectedBrowser: { family: 'chrome', present: ports.browser.present, lastSeenAt: ports.browser.lastSeenAt } }), browserWakeConnected: () => ports.browser.connected, startBridge: ports.bridge }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: ports.open, isPreferredBrowserRunning: async () => ports.running }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { backgroundChats: ports.backgroundChats } }) }));
 vi.mock('../src/main/session/input.js', () => ({ enqueueInput: ports.enqueue, cancelInput: ports.cancel, noteInputStartupError: ports.note, listInputs: async () => ports.rows }));
@@ -63,12 +63,12 @@ it('retries only the failed browser wake for the same queued UUID', async () => 
   ports.rows[0]!.state = 'browser'; ports.rows[0]!.error = 'Message queued. Browser startup failed: old';
   expect(await retryQueuedInputBrowser(request.id)).toBeNull();
 });
-it('publishes before connection startup and opens exactly one marked bootstrap while Chrome starts', async () => {
+it.each([undefined, 'control-api'] as const)('publishes before startup and opens one native marked bootstrap (%s)', async via => {
   let release!: () => void;
   ports.open.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve('chrome.exe'); }));
-  const first = sendDesktopInput(request);
+  const first = sendDesktopInput({ ...request, via });
   await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(1));
-  const second = sendDesktopInput({ ...request, id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' });
+  const second = sendDesktopInput({ ...request, via, id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' });
   await vi.waitFor(() => expect(ports.enqueue).toHaveBeenCalledTimes(2));
   expect(ports.open).toHaveBeenCalledTimes(1); release(); await Promise.all([first, second]);
   const url = new URL(ports.open.mock.calls[0]![0]);
@@ -88,9 +88,16 @@ it('keeps a failed browser launch queued and opens existing targets by exact ide
   await vi.waitFor(() => expect(ports.note).toHaveBeenCalled());
   expect(ports.note).toHaveBeenCalledWith(request.id, expect.stringContaining('Message queued. Browser startup failed'));
   ports.browser = { connected: true, present: true, lastSeenAt: 10 };
-  await sendDesktopInput(request); expect(ports.open).toHaveBeenCalledTimes(1);
+  ports.running = true;
+  const second = { ...request, id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' };
+  await sendDesktopInput(second);
+  await vi.waitFor(() => expect(ports.note).toHaveBeenCalledWith(second.id, null));
+  expect(ports.open).toHaveBeenCalledTimes(1);
   ports.browser = { connected: false, present: false, lastSeenAt: 10 };
-  await sendDesktopInput(request); await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(2));
+  ports.running = false;
+  const third = { ...request, id: 'cccccccc-dddd-4eee-8fff-000000000000' };
+  await sendDesktopInput(third);
+  await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(2));
 });
 
 it('cancels accepted input while waiting for connection without opening Chrome', async () => {

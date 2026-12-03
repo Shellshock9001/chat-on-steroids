@@ -33,7 +33,7 @@ vi.mock('electron', () => ({
 }));
 
 // This suite owns IPC behavior, not Electron's packaged-vs-checkout path discovery.
-vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null, prepareExtensionUpdate: () => null }));
+vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), publishExtension: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null, prepareExtensionUpdate: () => null }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: vi.fn(async () => 'chrome.exe') }));
 const surfacePaths = vi.hoisted(() => ({ forget: vi.fn(async () => undefined) }));
 vi.mock('../src/main/mcp/persistent-paths.js', () => ({
@@ -2972,13 +2972,12 @@ describe('Stop IPC exact session and turn authority', () => {
     // Stop shown for another chat than the session's now (a Compact & Resume moved it): nothing here changes.
     expect(await invoke({ id: session.id, expectedTurnId: 'ipc-stop-one', expectedConversationId: 'f3333333-aaaa-4bbb-8ccc-111111111111' })).toMatchObject({
       ok: false, error: 'That answer had already ended, so ChatGPT was not asked to stop. Compact & Resume was already moving this chat and goes on.' });
-    // Main's own read of the controls fails meanwhile: the named chat still binds, nothing else is touched.
     const bridge = await import('../src/main/bridge.js');
-    const read = vi.spyOn(bridge, 'sessionControlsFor').mockRejectedValueOnce(new Error('conversation_changed'));
+    await bridge.setSessionAutomation(session.id, 'loop');
     expect(await invoke({ id: session.id, expectedTurnId: 'ipc-stop-one', expectedConversationId: 'f3333333-aaaa-4bbb-8ccc-111111111111' })).toMatchObject({
       ok: false, error: 'That answer had already ended, so ChatGPT was not asked to stop. Compact & Resume was already moving this chat and goes on.' });
-    expect(read).toHaveBeenCalled();
-    read.mockRestore();
+    expect((await bridge.sessionControlsFor(session.id)).automation).toBe('loop');
+    await bridge.setSessionAutomation(session.id, 'off');
     await rebindSession(session.id, conversationId, 'f2222222-aaaa-4bbb-8ccc-111111111111');
     expect((await invoke({ id: session.id, expectedTurnId: 'ipc-stop-one' })).ok).toBe(false);
     const missing = await createSession({ title: 'No browser ownership', conversationId: null });

@@ -127,7 +127,7 @@ import {
   companionDiagnostics,
   sessionInputActivity,
   recoveryHeldByCalls, recoveryInputAllowed,
-  sessionControlsFor, userRequestViews, cancelAssistantRecovery, pickupNow, stopSessionTurn, endOwnWorkAfterStop, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, cancelSessionCompaction,
+  sessionControlsFor, userRequestViews, cancelAssistantRecovery, pickupNow, requestUserStop, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, cancelSessionCompaction,
   cancelWorkerCommands,
   chatUrl,
   revealChatInBrowser,
@@ -138,10 +138,9 @@ import {
   sweepStaleSwarm,
   unpair,
   followChatInBackground,
-  browserPickupContext,
   notifyBrowserActivity
 } from './bridge.js';
-import { extensionDir } from './extension-path.js';
+import { extensionDir, publishExtension } from './extension-path.js';
 import { APP_VERSION, extensionDownloadUrl } from './version.js';
 import {
   deleteSession,
@@ -175,6 +174,8 @@ import { setChatsTrusted, trustedChatIds } from './session/trusted-chats.js';
 import {
   clearAgent,
   onSwarmChange,
+  onWorkerChatsRetired,
+  retiredWorkerForConversation,
   pauseSwarmForDisable,
   persistAgentAuthorityNow,
   workerPrimeOwner,
@@ -2173,26 +2174,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:stopTurn', async payload => {
     const { id, expectedTurnId, expectedConversationId } = sessionIdArg.extend({ expectedTurnId: z.string().min(1).max(256),
       expectedConversationId: z.string().min(1).max(256).optional() }).parse(payload);
-    // The chat and its Goal or Loop as Stop found them, before any of it changes. The window names the
-    // chat it showed Stop for: a Compact & Resume that moved the session since is not that chat (CodeRabbit on #2066).
-    const found = await sessionControlsFor(id).catch(() => null);
-    // A failed read is no licence to act on whatever chat the session shows now: the named chat still binds,
-    // and Goal or Loop that could not be read is not counted as stopped (CodeRabbit on #2066).
-    const before = found ? { ...found, conversationId: expectedConversationId ?? found.conversationId }
-      : expectedConversationId ? { conversationId: expectedConversationId, automation: 'off' as const } : null;
-    try {
-      return await stopSessionTurn(id, expectedTurnId);
-    } catch (error) {
-      if (!(error instanceof Error) || error.message !== 'active_turn_changed') throw error;
-      // The answer Stop showed for is no longer running: the app's own work still stops (Haz on #1883),
-      // and the person reads what happened, not an error code.
-      const outcome = await endOwnWorkAfterStop(id, expectedTurnId, before);
-      throw new Error(outcome.resumeGoesOn
-        ? 'That answer had already ended, so ChatGPT was not asked to stop. Compact & Resume was already moving this chat and goes on.'
-        : outcome.ended
-          ? "That answer had already ended, so ChatGPT was not asked to stop. This chat's automatic work is stopped."
-          : 'That answer had already ended; there was nothing to stop.');
-    }
+    const outcome = await requestUserStop(id, expectedTurnId, expectedConversationId);
+    if (outcome.kind === 'requested') return outcome.controls;
+    throw new Error(outcome.resumeGoesOn
+      ? 'That answer had already ended, so ChatGPT was not asked to stop. Compact & Resume was already moving this chat and goes on.'
+      : outcome.ended
+        ? "That answer had already ended, so ChatGPT was not asked to stop. This chat's automatic work is stopped."
+        : 'That answer had already ended; there was nothing to stop.');
   });
   handle('sessions:releaseFinish', async (payload) => {
     const { id, expectedTurnId } = sessionIdArg.extend({ expectedTurnId: z.string().min(1).max(256) }).parse(payload);
@@ -2584,7 +2572,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
    * path the renderer did not choose.
    */
   handle('bridge:openExtensionFolder', async () => {
-    const dir = extensionDir();
+    const dir = publishExtension();
     if (!dir) {
       throw new Error(
         'The extension folder is missing from this installation. Reinstall the app, or use the extension/ folder from the source checkout.'
@@ -2784,7 +2772,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     target.webContents.send(channel, ...args);
   };
   configureInputDelivery({
-    pickupContext: () => browserPickupContext(),
+    workerRetired: conversationId => retiredWorkerForConversation(conversationId) !== null,
     recoveryAllowed: recoveryInputAllowed,
     callsHoldRecovery: recoveryHeldByCalls,
     activity: sessionInputActivity,
@@ -2850,6 +2838,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       const live = goalSwitchFor(conversationId);
       if (phase === 'after-send' && held.enabled && live.enabled && live.mode === held.mode) await setGoalReplyActiveNow(conversationId, true);
     }
+  });
+  // A broker retirement wakes the existing outbox reconciliation immediately.
+  // Its durable retirement lease also supplies recovery evidence on normal reads.
+  onWorkerChatsRetired(() => {
+    void listInputs().catch(error => logWarn(`worker input retirement: ${String(error)}`));
   });
 
   let statePushGeneration = 0;

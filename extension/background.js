@@ -1101,9 +1101,6 @@ function clearRetryIfIdle() {
 
 async function hello(candidate) {
   try {
-    // The first greeting should already name the build, but it is a diagnostic: never let it
-    // hold up discovery for longer than a packaged file read takes.
-    await Promise.race([workerStampReady, new Promise(resolve => setTimeout(resolve, 500))]);
     const response = await fetchBounded(`http://127.0.0.1:${candidate}/hello`, {
       cache: 'no-store',
       headers: versionHeaders()
@@ -1116,23 +1113,22 @@ async function hello(candidate) {
   }
 }
 
-/**
- * Which build of this extension is running, as written by scripts/write-extension-stamp.mjs.
- *
- * The manifest version cannot answer that: Chrome keeps a service worker alive across a folder
- * change, so a replaced extension reports the new version and runs the old code. The stamp is
- * written once per packaged build over every file the browser loads, so reading it here is one
- * fetch. A checkout that was never packaged has no stamp and sends no header.
- */
-let workerStampValue = '';
+// The release builder embeds this identity in the executing worker itself. A development
+// checkout deliberately has no release identity. Never read it from a mutable adjacent file.
+const workerStampValue = '';
 let browserId = '';
-const workerStampReady = (async () => {
+let extensionFamily = '';
+const extensionFamilyReady = (async () => {
+  if (globalThis.__cosBrowserWorker) { extensionFamily = 'cos'; return; }
+  if (typeof chrome.runtime.getBrowserInfo === 'function') { extensionFamily = 'firefox'; return; }
   try {
-    const stamped = await (await fetch(chrome.runtime.getURL('build-stamp.txt'))).text();
-    if (/^[0-9a-f]{12}$/.test(stamped.trim())) workerStampValue = stamped.trim();
-  } catch {
-    // No stamp: the app simply cannot compare builds, as before there was one.
-  }
+    if (await globalThis.navigator?.brave?.isBrave?.()) { extensionFamily = 'brave'; return; }
+    const brands = globalThis.navigator?.userAgentData?.brands || [];
+    const ua = globalThis.navigator?.userAgent || '';
+    if (brands.some(item => /Microsoft Edge/i.test(item.brand)) || /\bEdg(?:A|iOS)?\//.test(ua)) extensionFamily = 'edge';
+    else if (brands.some(item => /Brave/i.test(item.brand))) extensionFamily = 'brave';
+    else if (brands.some(item => /Google Chrome/i.test(item.brand)) || /\bChrome\//.test(ua)) extensionFamily = 'chrome';
+  } catch { /* Unknown identity cannot elect new work. */ }
 })();
 
 /** Lets the app say plainly when the two halves are out of step. */
@@ -1148,6 +1144,7 @@ function versionHeaders() {
     'x-extension-protocol': String(BRIDGE_PROTOCOL),
     ...(workerStampValue ? { 'x-extension-build': workerStampValue } : {}),
     ...(browserId ? { 'x-extension-browser': browserId } : {}),
+    ...(extensionFamily ? { 'x-extension-family': extensionFamily } : {}),
     // The app tells the person's own browser apart from the CoS browser's copy of this extension.
     'x-extension-host': globalThis.__cosBrowserWorker ? 'cos' : 'browser',
     // Firefox updates its add-on itself; the app neither offers its folder nor asks for a reload.
@@ -1233,6 +1230,7 @@ async function latchAppDisconnect() {
 /** One authenticated request. Returns { ok, status, data } and never throws. */
 async function call(path, init = {}, retried = false) {
   await load();
+  await extensionFamilyReady;
   const found = await discover();
   if (!found) return { ok: false, status: 0, error: 'app_not_found' };
   if (found.compatible === false) return { ok: false, status: 426, error: 'incompatible_extension' };
@@ -1816,7 +1814,7 @@ async function authorizeDocument(sender, message) {
   // A tab this extension opened for a command (a worker, a handoff) gets its rendering lease now,
   // not at the next status pass up to 40 s later: until then the hidden page loaded, chose its model
   // and waited for ChatGPT's composer so slowly that workers missed their start deadline (#1086).
-  if (opening && opening !== true && opening.commandId) void maintain(true).catch(() => undefined);
+  if (opening && opening !== true && opening.commandId) void maintain().catch(() => undefined);
   return { ok: true, tab: id, documentId, navigationEpoch: requestedEpoch };
 }
 
@@ -1850,7 +1848,7 @@ async function registerDocument(sender, message) {
   // A tab this extension opened for a command (a worker, a handoff) gets its rendering lease now,
   // not at the next status pass up to 40 s later: until then the hidden page loaded, chose its model
   // and waited for ChatGPT's composer so slowly that workers missed their start deadline (#1086).
-  if (opening && opening !== true && opening.commandId) void maintain(true).catch(() => undefined);
+  if (opening && opening !== true && opening.commandId) void maintain().catch(() => undefined);
   return { ok: true, tab: id, documentId, navigationEpoch: requestedEpoch };
 }
 
@@ -2295,7 +2293,7 @@ function resumeDeferredDesktopInputRetries() {
     }
     resume = true;
   }
-  if (resume) void maintain(true).catch(() => undefined);
+  if (resume) void maintain().catch(() => undefined);
 }
 
 function scheduleDesktopInputRetry(id, tabId, reason) {
@@ -2327,7 +2325,7 @@ function scheduleDesktopInputRetry(id, tabId, reason) {
       state.deferredWhileReloading = true;
       return;
     }
-    void maintain(true).catch(() => undefined);
+    void maintain().catch(() => undefined);
   }, delayMs);
   desktopInputOfferRetries.set(id, state);
 }
@@ -2352,19 +2350,20 @@ function offerDesktopInput(tabId, message) {
   );
 }
 
-// Missing-tab reports only expose a pre-claim failure in main; they never
-// authorize a new tab or Send. Keep their slow bridge requests off the single
+// Missing-tab observations reconcile reversible placement in main; they
+// never grant Send. Keep their slow bridge requests off the single
 // maintenance flight, with a small bound shared across consecutive passes.
 // A failed report leaves the durable election intact for the next normal pass.
 const openingUnavailableReports = new Map();
 const MAX_OPENING_UNAVAILABLE_REPORTS = 3;
-function reportUnavailableOpening(id, tab, stage) {
+function reportUnavailableOpening(id, tab, stage, conversationId, claimOwner) {
   if (openingUnavailableReports.has(id) || openingUnavailableReports.size >= MAX_OPENING_UNAVAILABLE_REPORTS) return;
+  const election = inputOpenings[id];
   const pending = call('/input/opening-unavailable', { method: 'POST',
-    body: JSON.stringify({ id, tab, stage }) }).then(async reply => {
-    // The app proved nothing reached the lost tab and grants a fresh one: forget the old election,
-    // so the next pass opens a new tab for this new chat (#1950 follow-up). Only then.
-    if (reply?.ok && reply.data?.reopen === true && inputOpenings[id]?.tab === tab) {
+    body: JSON.stringify({ id, tab, stage, ...(conversationId ? { conversationId } : {}), ...(claimOwner ? { claimOwner } : {}) }) }).then(async reply => {
+    // Replace only the exact election that reported the loss, not a newer
+    // election with a reused tab ID. Main fences any old preparation owner.
+    if (reply?.ok && reply.data?.reopen === true && inputOpenings[id] === election) {
       delete inputOpenings[id];
       await persistLive();
     }
@@ -2376,33 +2375,54 @@ function reportUnavailableOpening(id, tab, stage) {
   });
 }
 
-async function deliverDesktopInputs(inputs, background, reusableConversations = [], activeIds, refreshRendering = async () => {}) {
-  if (!Array.isArray(inputs)) return;
-  // A reload into a new build is under way: no tab is elected or message started now; the app offers
-  // them again to the reloaded extension (and refuses claims meanwhile).
-  if (extensionReloadPending) return;
-  // Only the app's complete outbox projection retires spent opening authority.
-  if (Array.isArray(activeIds)) {
-    const active = new Set(activeIds);
-    for (const id of Object.keys(inputOpenings)) if (!active.has(id)) delete inputOpenings[id];
+const inputDeliveryWork = new Map();
+let publishedInputIds = null;
+function deliverDesktopInputs(inputs, background, reusableConversations = [], activeIds, refreshRendering = async () => {}) {
+  if (!Array.isArray(inputs) || extensionReloadPending) return Promise.resolve();
+  const active = Array.isArray(activeIds) ? new Set(activeIds) : null;
+  publishedInputIds = active;
+  const work = [];
+  if (active) {
+    let changed = false;
+    for (const id of Object.keys(inputOpenings)) if (!active.has(id)) { delete inputOpenings[id]; changed = true; }
     for (const id of [...desktopInputOfferRetries.keys()]) if (!active.has(id)) clearDesktopInputRetry(id);
-    await persistLive();
+    if (changed) work.push(persistLive());
   } else {
     const offered = new Set(inputs.map(input => input?.id).filter(Boolean));
     for (const id of [...desktopInputOfferRetries.keys()]) if (!offered.has(id)) clearDesktopInputRetry(id);
   }
-  if (!inputs.length) {
-    clearDesktopInputRetries();
-    return;
+  if (!inputs.length) clearDesktopInputRetries();
+  for (const input of inputs) {
+    if (!input || !/^[a-f0-9-]{36}$/i.test(input.id)) continue;
+    if (inputDeliveryWork.has(input.id)) { work.push(inputDeliveryWork.get(input.id)); continue; }
+    const target = cleanConversationId(input.conversationId);
+    const key = target ? `conversation:${target}` : `input:${input.id}`;
+    // A different operation owns this conversation, not the rest of the browser.
+    if (browserStatusWork.has(key)) continue;
+    const flight = runBrowserStatusWork(key, () => deliverDesktopInput(input, background, reusableConversations, refreshRendering))
+      .finally(() => { if (inputDeliveryWork.get(input.id) === flight) inputDeliveryWork.delete(input.id); });
+    inputDeliveryWork.set(input.id, flight);
+    work.push(flight);
   }
+  return Promise.all(work).then(() => undefined);
+}
+async function deliverDesktopInput(input, background, reusableConversations, refreshRendering) {
+  const intent = connectionEpoch;
+  const current = () => intent === connectionEpoch && token && !disconnected && !extensionReloadPending &&
+    (input.close === true || !publishedInputIds || publishedInputIds.has(input.id));
+  if (!current()) return;
   let tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+  if (!current()) return;
+  const availableForInput = tab => !Object.entries(inputOpenings).some(([id, opening]) => id !== input.id && opening.tab === tab.id) &&
+    !browserStatusWork.has(`conversation:${conversationForTab(tab)}`);
   const elections = inputOpenings;
   const elect = async (id, record) => {
+    if (!current()) return false;
     elections[id] = record;
     await persistLive();
-    // Native preparation needs rendering before it can wait for a frame.
-    // Refresh the ordinary policy from this just-persisted election.
+    // Only the exact opening needs its rendering grant before page preparation.
     await refreshRendering();
+    return current() && elections[id] === record;
   };
   const matchesInput = (input, tab) => {
     if (!input || !/^[a-f0-9-]{36}$/i.test(input.id)) return false;
@@ -2417,207 +2437,224 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
         /^\/c\/local-chatgpt(?::|%3A)/i.test(url.pathname);
     } catch { return false; }
   };
-  for (const input of inputs.slice(0, 50)) {
-    if (!input || !/^[a-f0-9-]{36}$/i.test(input.id)) continue;
-    const target = cleanConversationId(input.conversationId);
-    const marker = `cos-input=${encodeURIComponent(input.id)}`;
-    const candidates = tabs.filter(tab => matchesInput(input, tab));
-    let tab = candidates.sort((a, b) => a.id - b.id)[0];
-    // A new chat's first message cancelled before Send: the tab the app opened for it shows only
-    // ChatGPT's start page and stayed open for good (2.1.40 release round). Only that exact, still
-    // owned page closes, and only when it proves nothing was typed or sent there. This entry never
-    // opens, elects or reuses a tab.
-    if (input.close === true && input.opening === true) {
-      if (!tab || target || tab.pinned || tab.pendingUrl || conversationFromUrl(tab.url)) continue;
-      const documentId = tabDocuments[String(tab.id)];
-      const source = { tab: tab.id, documentId, navigationEpoch: tabEpochs[String(tab.id)] };
-      try {
-        const proof = await tabReply(tab.id, { type: 'clf-close-cancelled-opening', id: input.id }, { documentId });
-        const current = await chrome.tabs.get(tab.id);
-        if (proof?.safe === true && ownsDocument(source) && !current.pinned && !current.pendingUrl &&
-            matchesInput(input, current) && !conversationFromUrl(current.url)) await chrome.tabs.remove(tab.id);
-      } catch { /* only the exact, still-owned, untouched opening page closes */ }
-      continue;
-    }
-    let elected = elections[input.id];
-    let recoveredReuse = null;
-    // A fresh app offer can follow a session rebind or the user's actual return.
-    // Transfer to an existing exact-chat document only. Opening authority stays
-    // spent, and main still owns the exclusive claim and final Send permission.
-    const returned = target && elected?.conversationId === target &&
-      !candidates.some(candidate => candidate.id === elected.tab);
-    if (target && elected && tab && (returned || (cleanConversationId(input.supersededConversationId) &&
-        input.supersededConversationId !== target && elected.conversationId !== target))) {
-      await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target });
+  const target = cleanConversationId(input.conversationId);
+  const marker = `cos-input=${encodeURIComponent(input.id)}`;
+  const candidates = tabs.filter(tab => matchesInput(input, tab));
+  let tab = candidates.sort((a, b) => a.id - b.id)[0];
+  // A new chat's first message cancelled before Send: the tab the app opened for it shows only
+  // ChatGPT's start page and stayed open for good (2.1.40 release round). Only that exact, still
+  // owned page closes, and only when it proves nothing was typed or sent there. This entry never
+  // opens, elects or reuses a tab.
+  if (input.close === true && input.opening === true) {
+    if (!tab || target || tab.pinned || tab.pendingUrl || conversationFromUrl(tab.url)) return;
+    const documentId = tabDocuments[String(tab.id)];
+    const source = { tab: tab.id, documentId, navigationEpoch: tabEpochs[String(tab.id)] };
+    try {
+      const proof = await tabReply(tab.id, { type: 'clf-close-cancelled-opening', id: input.id }, { documentId });
+      const current = await chrome.tabs.get(tab.id);
+      if (proof?.safe === true && ownsDocument(source) && !current.pinned && !current.pendingUrl &&
+          matchesInput(input, current) && !conversationFromUrl(current.url)) await chrome.tabs.remove(tab.id);
+    } catch { /* only the exact, still-owned, untouched opening page closes */ }
+    return;
+  }
+  let elected = elections[input.id];
+  let recoveredReuse = null;
+  // A fresh app offer can follow a session rebind or the user's actual return.
+  // Transfer to an existing exact-chat document only. Opening authority stays
+  // spent, and main still owns the exclusive claim and final Send permission.
+  const returned = target && elected?.conversationId === target &&
+    !candidates.some(candidate => candidate.id === elected.tab);
+  if (target && elected && tab && (returned || (cleanConversationId(input.supersededConversationId) &&
+      input.supersededConversationId !== target && elected.conversationId !== target))) {
+    if (!await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target })) return;
+    elected = elections[input.id];
+  }
+  const projectInput = !target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? input.project : null;
+  // Branch in new chat (#482): its first message is sent from ChatGPT's own branch of the source chat.
+  const branchInput = !target && input.branch && /^[0-9a-f-]{36}$/i.test(input.branch.conversationId) &&
+    /^[0-9a-f-]{36}$/i.test(input.branch.messageId) ? input.branch : null;
+  // An opening made for another Project (the person retried after the earlier one was gone)
+  // is spent on that one; this Project gets its own tab.
+  if (projectInput && elected && elected.project !== projectInput) {
+    delete elections[input.id];
+    await persistLive();
+    elected = null;
+  }
+  // A browser may create the marked tab and then lose its create() reply or
+  // suspend before the tab id is persisted. The pre-create checkpoint has
+  // spent opening authority, so no second tab is permitted. Recover custody
+  // from the exact marked tab that already exists instead: without this the
+  // message is offered once against a tab:null election and every rejected
+  // offer loses its fast retry, leaving a genuine customer input unclaimed.
+  if (tab && elected?.tab === null && (!target || elected.conversationId === target) &&
+      (elected.stage === 'opening' || elected.stage === undefined) && matchesInput(input, tab)) {
+    const existing = await chrome.tabs.get(tab.id).catch(() => null);
+    if (existing && matchesInput(input, existing)) {
+      if (!await elect(input.id, { ...elected, tab: existing.id, stage: 'ready' })) return;
       elected = elections[input.id];
+      tab = existing;
     }
-    const projectInput = !target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? input.project : null;
-    // Branch in new chat (#482): its first message is sent from ChatGPT's own branch of the source chat.
-    const branchInput = !target && input.branch && /^[0-9a-f-]{36}$/i.test(input.branch.conversationId) &&
-      /^[0-9a-f-]{36}$/i.test(input.branch.messageId) ? input.branch : null;
-    // An opening made for another Project (the person retried after the earlier one was gone)
-    // is spent on that one; this Project gets its own tab.
-    if (projectInput && elected && elected.project !== projectInput) {
-      delete elections[input.id];
-      await persistLive();
+  }
+  if (elected?.tab != null) tab = candidates.find(candidate => candidate.id === elected.tab);
+  // The tab opened on this linked Project's page for this new chat finished on ChatGPT's home,
+  // its marker gone: ChatGPT sends a deleted or unavailable Project there (measured 2026-10-10).
+  // Say so instead of leaving the message waiting with nothing on screen.
+  if (projectInput && !tab && elected?.stage === 'ready' && elected.project === projectInput && Number.isInteger(elected.tab)) {
+    const landed = tabs.find(row => row.id === elected.tab);
+    let home = false;
+    try { const url = new URL(landed?.url || ''); home = url.origin === 'https://chatgpt.com' && url.pathname === '/' && !url.search && !url.hash; } catch {}
+    if (landed && !landed.pendingUrl && landed.status === 'complete' && home) {
+      await call('/project-create', { method: 'POST', body: JSON.stringify({ action: 'gone', inputId: input.id, chatgptId: projectInput }) });
+      return;
+    }
+  }
+  // A prepare receipt can be lost after its exact document changes nothing. Do
+  // not replay from elapsed time: only the still-elected, still-owned document
+  // can prove that it is idle again and therefore no old preparation is live.
+  if (!tab && !target && elected?.stage === 'preparing' && Number.isInteger(elected.tab)) {
+    const candidate = tabs.find(row => row.id === elected.tab);
+    const reusable = new Set(reusableConversations);
+    // A completed conversation registry entry can survive New Chat and an
+    // extension reload. Only a concrete current/pending /c URL may protect a
+    // different conversation here; an unmarked home must reach the exact
+    // document/epoch/idle probe instead of deadlocking on stale metadata.
+    const concreteConversation = conversationFromUrl(candidate?.url) || conversationFromUrl(candidate?.pendingUrl);
+    if (candidate) {
+      if (candidate.pinned || candidate.pendingUrl || modelCatalogTarget?.tab === candidate.id ||
+          (concreteConversation && !reusable.has(concreteConversation))) return;
+      const source = { tab: candidate.id, documentId: tabDocuments[String(candidate.id)], navigationEpoch: tabEpochs[String(candidate.id)] };
+      if (!ownsDocument(source)) return;
+      const proof = await inputReuseProbe(candidate.id, source.documentId);
+      const current = await chrome.tabs.get(candidate.id).catch(() => null);
+      if (proof?.safe !== true || proof.navigationEpoch !== source.navigationEpoch || !ownsDocument(source) ||
+          !current || current.pinned || current.pendingUrl || current.url !== candidate.url) return;
+      // Logically clear this pass for one same-tab retry while the durable row
+      // remains custody if the document changes before preparation begins.
       elected = null;
+      recoveredReuse = source;
     }
-    if (elected?.tab != null) tab = candidates.find(candidate => candidate.id === elected.tab);
-    // The tab opened on this linked Project's page for this new chat finished on ChatGPT's home,
-    // its marker gone: ChatGPT sends a deleted or unavailable Project there (measured 2026-10-10).
-    // Say so instead of leaving the message waiting with nothing on screen.
-    if (projectInput && !tab && elected?.stage === 'ready' && elected.project === projectInput && Number.isInteger(elected.tab)) {
-      const landed = tabs.find(row => row.id === elected.tab);
-      let home = false;
-      try { const url = new URL(landed?.url || ''); home = url.origin === 'https://chatgpt.com' && url.pathname === '/' && !url.search && !url.hash; } catch {}
-      if (landed && !landed.pendingUrl && landed.status === 'complete' && home) {
-        await call('/project-create', { method: 'POST', body: JSON.stringify({ action: 'gone', inputId: input.id, chatgptId: projectInput }) });
-        continue;
+  }
+  if (input.close === true && input.lifetime === 'temporary-planner') {
+    if (!tab || tab.pinned) return;
+    const documentId = tabDocuments[String(tab.id)];
+    const source = { tab: tab.id, documentId, navigationEpoch: tabEpochs[String(tab.id)] };
+    try {
+      const proof = await tabReply(tab.id, { type: 'clf-close-temporary-planner', id: input.id, owner: input.owner }, { documentId });
+      const current = await chrome.tabs.get(tab.id);
+      const currentUrl = new URL(current.url);
+      const helperUrl = currentUrl.searchParams.get('temporary-chat') === 'true' &&
+        (currentUrl.searchParams.get('cos-input') === input.id || /^\/c\/[0-9a-f-]{36}$/i.test(currentUrl.pathname));
+      if (proof?.safe === true && ownsDocument(source) && !current.pinned && !current.pendingUrl && helperUrl) await chrome.tabs.remove(tab.id);
+    } catch { /* only the exact still-owned temporary document may close */ }
+    return;
+  }
+  // An existing target spends the same opening authority as a newly created tab.
+  // Losing it never authorizes another creation or a transfer to a different chat.
+  if (tab && !elected && !await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target })) return;
+  if (!tab) {
+    clearDesktopInputRetry(input.id);
+    // A tab assignment is placement, not a delivery receipt. The companion
+    // reports actual absence; main alone decides whether the original row
+    // remains replaceable. Navigation, ambiguous creation, and a failed
+    // all-tab query are not absence evidence.
+    if (elections[input.id] && !recoveredReuse) {
+      if (!branchInput && !input.lifetime && Number.isInteger(elected?.tab) &&
+          (!target || elected.conversationId === target) &&
+          ['ready', 'preparing'].includes(elected.stage)) {
+        const currentTabs = await chrome.tabs.query({}).catch(() => null);
+        const claimTab = typeof input.claimOwner === 'string' ? Number(input.claimOwner.split(':', 1)[0]) : elected.tab;
+        if (Number.isSafeInteger(claimTab) && Array.isArray(currentTabs) &&
+            !currentTabs.some(row => row.id === elected.tab || row.id === claimTab || matchesInput(input, row)))
+          reportUnavailableOpening(input.id, claimTab, elected.stage, target, input.claimOwner);
       }
+      return;
     }
-    // A prepare receipt can be lost after its exact document changes nothing. Do
-    // not replay from elapsed time: only the still-elected, still-owned document
-    // can prove that it is idle again and therefore no old preparation is live.
-    if (!tab && !target && elected?.stage === 'preparing' && Number.isInteger(elected.tab)) {
-      const candidate = tabs.find(row => row.id === elected.tab);
+    if (Object.keys(elections).length >= 1000) return;
+    // A new chat of a project with a native ChatGPT Project opens on that Project's own page;
+    // borrowing another tab would go through ChatGPT's New chat, which is the root.
+    const project = projectInput;
+    const url = target ? `https://chatgpt.com/c/${encodeURIComponent(target)}`
+      : branchInput ? `https://chatgpt.com/c/${encodeURIComponent(branchInput.conversationId)}?${marker}#${marker}`
+      : project ? `https://chatgpt.com/g/${project}/project?${marker}#${marker}`
+      : `https://chatgpt.com/?${input.lifetime === 'temporary-planner' ? 'temporary-chat=true&' : ''}${marker}#${marker}`;
+    // All new chats share native placement. Only the app's eligible managed
+    // conversations or an empty idle page can be reused, after exact document
+    // and draft proof. An unrelated personal conversation is never reusable.
+    if (!target && !project && !branchInput && input.lifetime !== 'temporary-planner') {
       const reusable = new Set(reusableConversations);
-      // A completed conversation registry entry can survive New Chat and an
-      // extension reload. Only a concrete current/pending /c URL may protect a
-      // different conversation here; an unmarked home must reach the exact
-      // document/epoch/idle probe instead of deadlocking on stale metadata.
-      const concreteConversation = conversationFromUrl(candidate?.url) || conversationFromUrl(candidate?.pendingUrl);
-      if (candidate) {
-        if (candidate.pinned || candidate.pendingUrl || modelCatalogTarget?.tab === candidate.id ||
-            (concreteConversation && !reusable.has(concreteConversation))) continue;
+      const choices = tabs.filter(candidate => availableForInput(candidate) && !candidate.pinned && !candidate.pendingUrl && modelCatalogTarget?.tab !== candidate.id &&
+        (recoveredReuse ? candidate.id === recoveredReuse.tab :
+          (!conversationForTab(candidate) || reusable.has(conversationForTab(candidate)))))
+        .sort((a, b) => Number(!!conversationForTab(a)) - Number(!!conversationForTab(b)) || a.id - b.id);
+      for (const candidate of choices) {
         const source = { tab: candidate.id, documentId: tabDocuments[String(candidate.id)], navigationEpoch: tabEpochs[String(candidate.id)] };
         if (!ownsDocument(source)) continue;
-        const proof = await inputReuseProbe(candidate.id, source.documentId);
+        const proof = recoveredReuse?.tab === source.tab && recoveredReuse.documentId === source.documentId && recoveredReuse.navigationEpoch === source.navigationEpoch
+          ? { safe: true, navigationEpoch: source.navigationEpoch }
+          : await inputReuseProbe(candidate.id, source.documentId);
         const current = await chrome.tabs.get(candidate.id).catch(() => null);
         if (proof?.safe !== true || proof.navigationEpoch !== source.navigationEpoch || !ownsDocument(source) ||
-            !current || current.pinned || current.pendingUrl || current.url !== candidate.url) continue;
-        // Logically clear this pass for one same-tab retry while the durable row
-        // remains custody if the document changes before preparation begins.
-        elected = null;
-        recoveredReuse = source;
-      }
-    }
-    if (input.close === true && input.lifetime === 'temporary-planner') {
-      if (!tab || tab.pinned) continue;
-      const documentId = tabDocuments[String(tab.id)];
-      const source = { tab: tab.id, documentId, navigationEpoch: tabEpochs[String(tab.id)] };
-      try {
-        const proof = await tabReply(tab.id, { type: 'clf-close-temporary-planner', id: input.id, owner: input.owner }, { documentId });
-        const current = await chrome.tabs.get(tab.id);
-        const currentUrl = new URL(current.url);
-        const helperUrl = currentUrl.searchParams.get('temporary-chat') === 'true' &&
-          (currentUrl.searchParams.get('cos-input') === input.id || /^\/c\/[0-9a-f-]{36}$/i.test(currentUrl.pathname));
-        if (proof?.safe === true && ownsDocument(source) && !current.pinned && !current.pendingUrl && helperUrl) await chrome.tabs.remove(tab.id);
-      } catch { /* only the exact still-owned temporary document may close */ }
-      continue;
-    }
-    // An existing target spends the same opening authority as a newly created tab.
-    // Losing it never authorizes another creation or a transfer to a different chat.
-    if (tab && !elected) await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target });
-    if (!tab) {
-      clearDesktopInputRetry(input.id);
-      // Handout is opening authority, not a missing delivery receipt. A closed or
-      // unresponsive elected document never grants another opening attempt.
-      if (elections[input.id] && !recoveredReuse) {
-        // Chrome tab ids do not survive every close/restart. Keep spent opening
-        // authority, but let main expose a safe pre-claim failure instead of waiting
-        // forever. A successful all-tab scan must prove absence, not just navigation
-        // away from ChatGPT; another marked tab or an unreadable scan stays ambiguous.
-        if (!target && !branchInput && !input.lifetime && Number.isInteger(elected?.tab) &&
-            ['ready', 'preparing'].includes(elected.stage)) {
-          const currentTabs = await chrome.tabs.query({}).catch(() => null);
-          if (Array.isArray(currentTabs) && !currentTabs.some(row => row.id === elected.tab || matchesInput(input, row)))
-            reportUnavailableOpening(input.id, elected.tab, elected.stage);
-        }
-        continue;
-      }
-      if (Object.keys(elections).length >= 1000) continue;
-      // A new chat of a project with a native ChatGPT Project opens on that Project's own page;
-      // borrowing another tab would go through ChatGPT's New chat, which is the root.
-      const project = projectInput;
-      const url = target ? `https://chatgpt.com/c/${encodeURIComponent(target)}`
-        : branchInput ? `https://chatgpt.com/c/${encodeURIComponent(branchInput.conversationId)}?${marker}#${marker}`
-        : project ? `https://chatgpt.com/g/${project}/project?${marker}#${marker}`
-        : `https://chatgpt.com/?${input.lifetime === 'temporary-planner' ? 'temporary-chat=true&' : ''}${marker}#${marker}`;
-      if (!target && !project && !branchInput && input.lifetime !== 'temporary-planner') {
-        const reusable = new Set(reusableConversations);
-        const choices = tabs.filter(candidate => !candidate.pinned && !candidate.pendingUrl && modelCatalogTarget?.tab !== candidate.id &&
-          (recoveredReuse ? candidate.id === recoveredReuse.tab :
-            (!conversationForTab(candidate) || reusable.has(conversationForTab(candidate)))))
-          .sort((a, b) => Number(!!conversationForTab(a)) - Number(!!conversationForTab(b)) || a.id - b.id);
-        for (const candidate of choices) {
-          const source = { tab: candidate.id, documentId: tabDocuments[String(candidate.id)], navigationEpoch: tabEpochs[String(candidate.id)] };
-          if (!ownsDocument(source)) continue;
-          const proof = recoveredReuse?.tab === source.tab && recoveredReuse.documentId === source.documentId && recoveredReuse.navigationEpoch === source.navigationEpoch
-            ? { safe: true, navigationEpoch: source.navigationEpoch }
-            : await inputReuseProbe(candidate.id, source.documentId);
-          const current = await chrome.tabs.get(candidate.id).catch(() => null);
-          if (proof?.safe !== true || proof.navigationEpoch !== source.navigationEpoch || !ownsDocument(source) ||
-              !current || current.pinned || current.pendingUrl || current.url !== candidate.url) continue;
-          const borrowed = conversationForTab(candidate);
-          if (borrowed) tabReuses[String(candidate.id)] = { documentId: source.documentId, conversationId: borrowed, at: Date.now() };
-          await elect(input.id, { ...source, url: current.url, stage: 'preparing' });
-          const leased = await chrome.tabs.get(candidate.id).catch(() => null);
-          if (!ownsDocument(source) || !leased || leased.pinned || leased.pendingUrl || leased.url !== current.url || !token || disconnected) break;
-          const owner = (await chrome.storage.session.get('modelCatalogOwner')).modelCatalogOwner;
-          if (owner?.tab === candidate.id) await chrome.storage.session.set({ modelCatalogOwner: { ...owner, handedToInput: input.id } });
-          const prepared = await prepareDesktopInputReceipt(candidate.id, input.id, source.documentId);
-          const latest = await chrome.tabs.get(candidate.id).catch(() => null);
-          if (!latest || latest.pendingUrl || tabDocuments[String(candidate.id)] !== source.documentId) break;
-          if (prepared?.ready === true && matchesInput(input, latest)) {
-            await elect(input.id, { tab: candidate.id, stage: 'ready' });
-            tab = latest;
-            offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: null });
-          } else if (prepared?.fallback === true && prepared.preSend === true) {
-            // Explicit native transition failure, before claim/insertion/send, owns
-            // exactly one replacement. Persist that expenditure before Chrome awaits.
-            await elect(input.id, { tab: null, stage: 'opening', fallbackUsed: true });
-            tab = await createChatTab(url, background);
-            await protectCreatedTab(tab);
-            await elect(input.id, { tab: tab.id, stage: 'ready', fallbackUsed: true });
-            tabs.push(tab);
-            // A failed New Chat transition can leave the borrowed managed page
-            // empty. Its conversation ownership is gone, so ordinary pruning can
-            // never retire it. The same preparation owns this exact one-hop home;
-            // close it only after the replacement exists and a fresh draft check.
-            if (reusable.has(conversationFromUrl(candidate.url)) && latest.url === 'https://chatgpt.com/' &&
-                tabEpochs[String(candidate.id)] === source.navigationEpoch + 1) {
-              const abandoned = { ...source, navigationEpoch: source.navigationEpoch + 1 };
-              try {
-                const proof = await tabReply(candidate.id, { type: 'clf-tab-close-check', conversationId: null }, { documentId: source.documentId });
-                const current = await chrome.tabs.get(candidate.id);
-                if (proof?.safe === true && proof.conversationId === null && proof.navigationEpoch === abandoned.navigationEpoch &&
-                    ownsDocument(abandoned) && current && !current.pinned && !current.pendingUrl && current.url === 'https://chatgpt.com/') {
-                  await chrome.tabs.remove(candidate.id);
-                  tabs = tabs.filter(row => row.id !== candidate.id);
-                }
-              } catch { /* A draft, navigation or missing proof keeps the document. */ }
-            }
+            !current || current.pinned || current.pendingUrl || current.url !== candidate.url || !availableForInput(current)) continue;
+        const borrowed = conversationForTab(candidate);
+        if (borrowed) tabReuses[String(candidate.id)] = { documentId: source.documentId, conversationId: borrowed, at: Date.now() };
+        if (!await elect(input.id, { ...source, url: current.url, stage: 'preparing' })) return;
+        const leased = await chrome.tabs.get(candidate.id).catch(() => null);
+        if (!ownsDocument(source) || !leased || leased.pinned || leased.pendingUrl || leased.url !== current.url || !token || disconnected) break;
+        const owner = (await chrome.storage.session.get('modelCatalogOwner')).modelCatalogOwner;
+        if (owner?.tab === candidate.id) await chrome.storage.session.set({ modelCatalogOwner: { ...owner, handedToInput: input.id } });
+        const prepared = await prepareDesktopInputReceipt(candidate.id, input.id, source.documentId);
+        const latest = await chrome.tabs.get(candidate.id).catch(() => null);
+        if (!latest || latest.pendingUrl || tabDocuments[String(candidate.id)] !== source.documentId) break;
+        if (prepared?.ready === true && matchesInput(input, latest)) {
+          if (!await elect(input.id, { tab: candidate.id, stage: 'ready' })) return;
+          tab = latest;
+          offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: null });
+        } else if (prepared?.fallback === true && prepared.preSend === true) {
+          // Explicit native transition failure, before claim/insertion/send, owns
+          // exactly one replacement. Persist that expenditure before Chrome awaits.
+          if (!await elect(input.id, { tab: null, stage: 'opening', fallbackUsed: true })) return;
+          tab = await createChatTab(url, background);
+          await protectCreatedTab(tab);
+          if (!await elect(input.id, { tab: tab.id, stage: 'ready', fallbackUsed: true })) return;
+          tabs.push(tab);
+          // A failed New Chat transition can leave the borrowed managed page
+          // empty. Its conversation ownership is gone, so ordinary pruning can
+          // never retire it. The same preparation owns this exact one-hop home;
+          // close it only after the replacement exists and a fresh draft check.
+          if (reusable.has(conversationFromUrl(candidate.url)) && latest.url === 'https://chatgpt.com/' &&
+              tabEpochs[String(candidate.id)] === source.navigationEpoch + 1) {
+            const abandoned = { ...source, navigationEpoch: source.navigationEpoch + 1 };
+            try {
+              const proof = await tabReply(candidate.id, { type: 'clf-tab-close-check', conversationId: null }, { documentId: source.documentId });
+              const current = await chrome.tabs.get(candidate.id);
+              if (proof?.safe === true && proof.conversationId === null && proof.navigationEpoch === abandoned.navigationEpoch &&
+                  ownsDocument(abandoned) && current && !current.pinned && !current.pendingUrl && current.url === 'https://chatgpt.com/') {
+                await chrome.tabs.remove(candidate.id);
+                tabs = tabs.filter(row => row.id !== candidate.id);
+              }
+            } catch { /* A draft, navigation or missing proof keeps the document. */ }
           }
-          break;
         }
-        if (elections[input.id]) continue;
+        break;
       }
-      await elect(input.id, { tab: null, stage: 'opening', conversationId: target, ...(project ? { project } : {}) });
-      tab = await createChatTab(url, background);
-      await protectCreatedTab(tab);
-      await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target, ...(project ? { project } : {}) });
-      tabs.push(tab);
-      continue;
+      if (elections[input.id]) return;
     }
-    offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: target,
-      ...(!target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? { project: input.project } : {}),
-      ...(input.recovery ? { recovery: input.recovery } : {}),
-      ...(input.silenceTurnId ? { silenceTurnId: input.silenceTurnId } : {}),
-      ...(input.directTurn ? { directTurn: input.directTurn } : {}), ...(input.lifetime ? { lifetime: input.lifetime } : {}),
-      ...(branchInput ? { branch: { conversationId: branchInput.conversationId, messageId: branchInput.messageId } } : {}),
-      // Edit & resubmit (#365): the question in this chat that ChatGPT's own edit replaces.
-      ...(target && input.edit && /^[0-9a-f-]{36}$/i.test(input.edit.messageId) ? { edit: { messageId: input.edit.messageId } } : {}) });
+    if (!await elect(input.id, { tab: null, stage: 'opening', conversationId: target, ...(project ? { project } : {}) })) return;
+    tab = await createChatTab(url, background);
+    await protectCreatedTab(tab);
+    if (!await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target, ...(project ? { project } : {}) })) return;
+    tabs.push(tab);
+    return;
   }
+  if (!current()) return;
+  offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: target,
+    ...(!target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? { project: input.project } : {}),
+    ...(input.recovery ? { recovery: input.recovery } : {}),
+    ...(input.silenceTurnId ? { silenceTurnId: input.silenceTurnId } : {}),
+    ...(input.directTurn ? { directTurn: input.directTurn } : {}), ...(input.lifetime ? { lifetime: input.lifetime } : {}),
+    ...(branchInput ? { branch: { conversationId: branchInput.conversationId, messageId: branchInput.messageId } } : {}),
+    // Edit & resubmit (#365): the question in this chat that ChatGPT's own edit replaces.
+    ...(target && input.edit && /^[0-9a-f-]{36}$/i.test(input.edit.messageId) ? { edit: { messageId: input.edit.messageId } } : {}) });
 }
 
 // A read-only catalog inspection must never hold the recovery maintenance flight.
@@ -2862,7 +2899,8 @@ function catalogTabNonce(tab) {
 /** A command-owned opening is authored work, never an idle model-catalog surface. */
 function catalogCandidateTab(tab) {
   const custody = discardProtectedTabs[String(tab?.id)];
-  return !(custody && custody !== true && commandMarkerId(custody.commandId));
+  return !(custody && custody !== true && commandMarkerId(custody.commandId)) &&
+    !Object.values(inputOpenings).some(opening => opening.tab === tab?.id);
 }
 
 function inspectRequestedModels(request) {
@@ -3151,7 +3189,7 @@ function connectWakeSocket() {
     else if (event.data === 'browser-control') void pumpBrowserControl().catch(() => undefined);
     else if (event.data === 'wake') {
       void pumpBrowserControl().catch(() => undefined);
-      void maintain(true).catch(() => undefined);
+      void maintain().catch(() => undefined);
     } else if (event.data === 'activity') {
       void notifyActivityTabs(null).catch(() => undefined);
     } else if (typeof event.data === 'string' && event.data.startsWith('activity:')) {
@@ -3167,6 +3205,14 @@ function connectWakeSocket() {
     }
   };
   // Existing startup/maintenance reconnects after app/browser restart. No retry timer.
+}
+// Preference changes have their own exact nonce and receipt. They are not a
+// prerequisite for another conversation's input, nor for the next status pass.
+let browserPreferenceFlight = null;
+function dispatchBrowserPreferences(request) {
+  if (!request || browserPreferenceFlight) return;
+  browserPreferenceFlight = applyRequestedBrowserPreferences(request)
+    .catch(() => undefined).finally(() => { browserPreferenceFlight = null; });
 }
 async function applyRequestedBrowserPreferences(request) {
   if (!request || !/^[a-f0-9-]{36}$/i.test(request.nonce) || !Number.isFinite(request.expiresAt) ||
@@ -3238,7 +3284,7 @@ async function closeLeftoverOpenings(tabs, listed, handed, liveCommands = null) 
 
 /** Retire idle app-owned documents and redundant copies, preserving exact unsent drafts. */
 
-async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
+async function pruneManagedTabs(tabs, policy, protectedChats, closable, policyCurrent = () => true) {
   const retired = new Set((Array.isArray(policy.retiredConversations) ? policy.retiredConversations : []).map(cleanConversationId).filter(Boolean));
   const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
   for (const id of closable) managed.add(id);
@@ -3263,6 +3309,8 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   for (const tab of candidates) {
     const conversationId = conversationForTab(tab);
     if (!Number.isInteger(tab.id) || tab.pinned) continue;
+    if (!policyCurrent()) break;
+    if (browserStatusWork.has(`conversation:${conversationId}`)) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
     if (protectedChats.has(conversationId)) continue;
     // App policy can release an idle page without retiring its durable worker/chat.
@@ -3293,6 +3341,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       const removed = await serializeTab(tab.id, async () => {
         const latest = await chrome.tabs.get(tab.id);
         if (latest.pinned || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (!policyCurrent() || browserStatusWork.has(`conversation:${conversationId}`)) return false;
         await chrome.tabs.remove(tab.id);
         tabRemovals[String(tab.id)] = { ...source, conversationId };
         tabRemovals = Object.fromEntries(Object.entries(tabRemovals).slice(-1000));
@@ -3323,14 +3372,50 @@ async function ensurePaired() {
   return true;
 }
 
-function maintain(woken = false) {
-  // Alarm, observation-drain and startup can arrive while tabs.create is awaiting Chrome.
-  // Share the whole scan/create pass so one outbox UUID cannot acquire two tabs before ACK.
-  if (maintenanceFlight) { maintenanceAgain ||= woken; return maintenanceFlight; }
-  maintenanceFlight = (async () => {
-    do { maintenanceAgain = false; await maintainOnce(); } while (maintenanceAgain);
-  })().finally(() => { maintenanceFlight = null; });
-  return maintenanceFlight;
+// Status publication is single-flight; execution belongs to the exact work owner.
+// An unrelated browser operation cannot hold the next authenticated outbox snapshot.
+const browserStatusWork = new Map();
+let browserStatusRevision = 0;
+let latestRenderingPolicy = () => false;
+async function refreshPublishedRendering(tabs) {
+  if (!activeTabs || !token || disconnected) return;
+  tabs ||= await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+  if (!token || disconnected) return;
+  const wanted = latestRenderingPolicy;
+  await renderingLeases(() => activeTabs.set('policy', tabs.filter(wanted), tab => latestRenderingPolicy(tab)));
+}
+function runBrowserStatusWork(key, operation) {
+  const existing = browserStatusWork.get(key);
+  if (existing) return existing;
+  const flight = Promise.resolve().then(operation).finally(() => {
+    if (browserStatusWork.get(key) === flight) browserStatusWork.delete(key);
+  });
+  browserStatusWork.set(key, flight);
+  return flight;
+}
+function maintain() {
+  if (maintenanceFlight) { maintenanceAgain = true; return maintenanceFlight.completed; }
+  const work = [];
+  const flight = {};
+  maintenanceFlight = flight;
+  const intake = (async () => {
+    try {
+      do {
+        maintenanceAgain = false;
+        const snapshot = await collectBrowserStatus();
+        if (snapshot) {
+          snapshot.completed.catch(() => undefined);
+          work.push(snapshot.completed);
+        }
+      } while (maintenanceAgain);
+    } finally {
+      // Release in the same synchronous continuation as the last wake check.
+      // A separate promise.finally microtask can lose a newly arrived wake.
+      if (maintenanceFlight === flight) maintenanceFlight = null;
+    }
+  })();
+  flight.completed = intake.then(() => Promise.all(work)).then(() => undefined);
+  return flight.completed;
 }
 
 /**
@@ -3670,7 +3755,6 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
   if (extensionReloadPending) return;
   if (updatedByBrowser()) { extensionUpdateHold = offer ? 'browser-updates-itself' : null; return; }
   if (!offer || typeof offer.build !== 'string' || !/^[0-9a-f]{12}$/.test(offer.build)) { extensionUpdateHold = null; return; }
-  await workerStampReady;
   if (!workerStampValue || workerStampValue === offer.build) { extensionUpdateHold = null; return; }
   // A chat with an agent or an active Goal is usually just waiting; only running work counts.
   if (offer.busy !== false) { extensionUpdateHold = 'app-busy'; return; }
@@ -3722,7 +3806,8 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
   }
 }
 
-async function maintainOnce() {
+async function collectBrowserStatus() {
+  await load();
   // The app decides whether there is recovery work; a worker holding no tabs is not a worker
   // with nothing to do, it is the one that has to open the chat the app is owed.
   if (token === null) {
@@ -3762,11 +3847,29 @@ async function maintainOnce() {
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (!reply.ok || !reply.data) { await renderingLeases(() => activeTabs?.revoke()); return; }
-  await rememberBackgroundPlacement(reply.data.backgroundPlacement);
+  const revision = ++browserStatusRevision;
+  const policyCurrent = () => revision === browserStatusRevision && intent === connectionEpoch && token && !disconnected;
+  const placementStored = rememberBackgroundPlacement(reply.data.backgroundPlacement);
   const liveChats = new Set(Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : []);
   const liveOpenings = new Set(Array.isArray(reply.data.inputOpeningIds) ? reply.data.inputOpeningIds : []);
   const liveCommands = new Set(Array.isArray(reply.data.commandIds) ? reply.data.commandIds : []);
   const liveSending = Array.isArray(reply.data.inputSendingIds) ? new Set(reply.data.inputSendingIds) : null;
+  // An authorized Send is never offered again. Reconcile its lost receipt
+  // custody using the same missing-tab route as an unspent placement. A
+  // successful all-tab query, not a timeout or a missing ChatGPT URL, proves
+  // absence; a tab that merely navigated cannot be treated as closed.
+  if (Array.isArray(reply.data.inputReceiptClaims) && reply.data.inputReceiptClaims.length) {
+    void (async () => {
+      const tabs = await chrome.tabs.query({}).catch(() => null);
+      if (!Array.isArray(tabs) || !policyCurrent()) return;
+      for (const claim of reply.data.inputReceiptClaims) {
+        if (!claim || !/^[a-f0-9-]{36}$/i.test(claim.id) || typeof claim.claimOwner !== 'string') continue;
+        const tab = Number(claim.claimOwner.split(':', 1)[0]);
+        if (!Number.isSafeInteger(tab) || tab < 0 || !claim.claimOwner.startsWith(`${tab}:`) || tabs.some(row => row.id === tab)) continue;
+        reportUnavailableOpening(claim.id, tab, 'ready', claim.conversationId, claim.claimOwner);
+      }
+    })().catch(() => undefined);
+  }
   void reloadForExtensionUpdate(reply.data.extensionUpdate, liveOpenings, liveCommands, liveSending).catch(() => undefined);
   void followApp(reply.data).catch(() => undefined);
   followAppearance(reply.data.appearance);
@@ -3812,17 +3915,9 @@ async function maintainOnce() {
           tabEpochs[String(tab.id)] >= opening.navigationEpoch && tabEpochs[String(tab.id)] <= opening.navigationEpoch + 1));
     } catch { return false; }
   };
-  const refreshRendering = async (tabs) => {
-    if (!activeTabs || intent !== connectionEpoch || !token || disconnected) return;
-    tabs ||= await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
-    // Bounded, and never fatal to the pass: a lease is a debugger command to each background chat tab,
-    // and one that never answered, or failed to release, kept every later pass from reaching its repairs
-    // (2026-11-01: a Loop chat's repairs were handed out ten times and never claimed, twice).
-    if (intent === connectionEpoch && token && !disconnected)
-      await renderingLeases(() => activeTabs.set('policy', tabs.filter(renderingWanted), renderingWanted));
-  };
-  // Reuse the app's current work policy. Old history, pins and tab presence do not qualify.
-  await refreshRendering(observedTabs);
+  latestRenderingPolicy = renderingWanted;
+  const refreshRendering = refreshPublishedRendering;
+  const initialRendering = refreshRendering(observedTabs);
   // Diagnostic page reads share one bounded flight and never delay recovery or input.
   publishCompanionDiagnostics();
   connectWakeSocket();
@@ -3846,12 +3941,14 @@ async function maintainOnce() {
         .map((sent) => ({ text: sent.text, messageId: sent.messageId })).slice(0, 10) } : {})
     }))
     .filter((entry) => entry.conversationId && entry.token);
-  // Fulfilling a due repair must not wait behind window layout, input preparation
-  // or serial idle-tab probes. Keep the same single maintenance owner and receipt.
-  await performBrowserRepairs(repairs, reply.data);
-  // Reuse this maintenance scan/cadence; recorder repair must never delay owed actions.
+  const work = [placementStored, initialRendering];
+  for (const repair of repairs) {
+    const key = `conversation:${repair.conversationId}`;
+    if (browserStatusWork.has(key)) continue;
+    work.push(runBrowserStatusWork(key, () => repairBrowserConversation(repair, reply.data)));
+  }
   void restoreSilentRecorders(observedTabs, intent).catch(() => undefined);
-  await applyRequestedBrowserPreferences(reply.data.browserPreferenceRequest);
+  dispatchBrowserPreferences(reply.data.browserPreferenceRequest);
   void offerStopTurns(reply.data.stopTurns, reply.data.background === true);
   const bounds = reply.data.browserWindowBounds;
   if (bounds && Number.isInteger(bounds.width) && bounds.width > 0 && bounds.width <= 800 &&
@@ -3859,104 +3956,116 @@ async function maintainOnce() {
     backgroundWindowBounds = { width: bounds.width, height: bounds.height,
       ...(Number.isInteger(bounds.left) && Number.isInteger(bounds.top) ? { left: bounds.left, top: bounds.top } : {}) };
   }
-  const backgroundReady = await reconcileBackgroundWindow(reply.data);
-  await syncKeepAwake(observedTabs).catch(() => undefined);
-  if (reply.data.placement) {
+  // Placement owns its own window/group; it is not an admission or page-claim gate.
+  const placement = runBrowserStatusWork('placement', () => reconcileBackgroundWindow(reply.data)).catch(() => false);
+  work.push(placement);
+  work.push(runBrowserStatusWork('keep-awake', () => syncKeepAwake(observedTabs).catch(() => undefined)));
+  if (reply.data.placement) work.push(runBrowserStatusWork('successor', async () => {
     await placeSuccessorChat(reply.data.placement, null);
     await refreshRendering();
-  }
+  }));
   inspectRequestedModels(reply.data.modelCatalogRequest);
-  await rememberConnectorNames(reply.data.connectorNames);
-  await rememberConnectorApps(reply.data.connectorApps);
+  work.push(runBrowserStatusWork('connector-directory', async () => {
+    await rememberConnectorNames(reply.data.connectorNames);
+    await rememberConnectorApps(reply.data.connectorApps);
+  }));
   inspectRequestedPluginRefresh(reply.data.pluginRefreshRequests, reply.data.background === true, reply.data.browserOnly === true);
   void inspectProjectCreates(reply.data.projectCreateRequests);
   const repairConversations = new Set(repairs.map(entry => entry.conversationId));
-  // Reloading the same document races its final input offer. Repair it now; the
-  // still-durable app row is offered on the next status pass after the reload.
   const inputs = Array.isArray(reply.data.inputs)
     ? reply.data.inputs.filter(input => !repairConversations.has(cleanConversationId(input?.conversationId)))
     : reply.data.inputs;
-  await deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering);
-  if (!backgroundReady) await reconcileBackgroundWindow(reply.data);
-  const monitoring = reply.data.recoveryMonitoring === true;
-  if (monitoring !== recoveryMonitoring) {
-    recoveryMonitoring = monitoring;
-    await persistLive().catch(() => undefined);
-  }
-  if (await acceptBrowserRevivals(reply.data)) await recoverDeferredRevivals();
-  const nonDiscardable = new Set(
-    (Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : [])
-      .map(cleanConversationId)
-      .filter(Boolean)
-  );
-  const protectionWork = nonDiscardable.size > 0 || Object.keys(discardProtectedTabs).length > 0;
-  // Chats the app has finished with: compacted source chats and stopped worker chats beyond
-  // the ones the prime is likely to come back to. Their tabs are memory and nothing else.
-  const closable = new Set(
-    (Array.isArray(reply.data.closableConversations) ? reply.data.closableConversations : [])
-      .map(cleanConversationId)
-      .filter((conversationId) => conversationId && !nonDiscardable.has(conversationId))
-  );
-  const managedWork = Array.isArray(reply.data.managedConversations) && reply.data.managedConversations.length > 0;
-  if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0) return clearRetryIfIdle();
-  let tabs = [];
-  try {
-    tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
-  } catch {
-    return;
-  }
-  // Include this pass's newly elected input tab. The outbox projection, not its old marker,
-  // keeps the opening eligible until the conversation's normal activity grant takes over.
-  await refreshRendering(tabs);
-  tabs = await pruneManagedTabs(tabs, reply.data, nonDiscardable, closable);
-  if (protectionWork) {
-    let changed = false;
-    for (const tab of tabs) {
-      if (!Number.isInteger(tab && tab.id)) continue;
-      const key = String(tab.id);
-      const custody = discardProtectedTabs[key];
-      const ours = Boolean(custody);
-      const conversation = conversationForTab(tab);
-      const carrying = custody && custody !== true && Array.isArray(reply.data.commandIds) &&
-        reply.data.commandIds.includes(custody.commandId) && Date.now() >= custody.at &&
-        Date.now() - custody.at < COMMAND_TAB_PROTECTION_MS &&
-        (!custody.conversationId || custody.conversationId === conversation) &&
-        (!tab.pendingUrl || tab.pendingUrl === tab.url ||
-          !conversation && tab.pendingUrl === custody.url);
-      if (carrying && conversation && !custody.conversationId) {
-        custody.conversationId = conversation;
-        changed = true;
-      }
-      // Legacy input openings still use their marker; a retired command cannot borrow it.
-      const opening = custody === true && !conversation && /[?&#](?:clf|cos-input)=/.test(tab.pendingUrl || tab.url || '');
-      const protect = opening || carrying || nonDiscardable.has(conversation);
-      if (custody && custody !== true && !carrying && protect) {
-        discardProtectedTabs[key] = true;
-        changed = true;
-      }
-      if (protect && tab.autoDiscardable !== false) {
-        try {
-          await chrome.tabs.update(tab.id, { autoDiscardable: false });
-          if (!ours) {
-            discardProtectedTabs[key] = true;
-            changed = true;
-          }
-        } catch {
-          // The tab changed after the scan. Its lifecycle event or the next pass reconciles it.
-        }
-      } else if (!protect && ours) {
-        try {
-          await chrome.tabs.update(tab.id, { autoDiscardable: true });
-          delete discardProtectedTabs[key];
-          changed = true;
-        } catch {
-          // Keep ownership so a transient failure cannot leave the tab protected forever.
-        }
-      }
+  const delivery = deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering);
+  work.push(delivery);
+  work.push(runBrowserStatusWork('tab-policy', async () => {
+    // Reconcile after new openings for this snapshot; other snapshots still enter independently.
+    await delivery.catch(() => undefined);
+    if (!policyCurrent()) return;
+    if (!await placement && policyCurrent()) await reconcileBackgroundWindow(reply.data).catch(() => false);
+    if (!policyCurrent()) return;
+    const monitoring = reply.data.recoveryMonitoring === true;
+    if (monitoring !== recoveryMonitoring) {
+      recoveryMonitoring = monitoring;
+      await persistLive().catch(() => undefined);
     }
-    if (changed) await persistLive().catch(() => undefined);
-  }
-  if (repairs.length === 0) return clearRetryIfIdle();
+    if (await acceptBrowserRevivals(reply.data)) await recoverDeferredRevivals();
+    const nonDiscardable = new Set(
+      (Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : [])
+        .map(cleanConversationId)
+        .filter(Boolean)
+    );
+    const protectionWork = nonDiscardable.size > 0 || Object.keys(discardProtectedTabs).length > 0;
+    // Chats the app has finished with: compacted source chats and stopped worker chats beyond
+    // the ones the prime is likely to come back to. Their tabs are memory and nothing else.
+    const closable = new Set(
+      (Array.isArray(reply.data.closableConversations) ? reply.data.closableConversations : [])
+        .map(cleanConversationId)
+        .filter((conversationId) => conversationId && !nonDiscardable.has(conversationId))
+    );
+    const managedWork = Array.isArray(reply.data.managedConversations) && reply.data.managedConversations.length > 0;
+    if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0) return clearRetryIfIdle();
+    let tabs = [];
+    try {
+      tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+    } catch {
+      return;
+    }
+    // Include this pass's newly elected input tab. The outbox projection, not its old marker,
+    // keeps the opening eligible until the conversation's normal activity grant takes over.
+    await refreshRendering(tabs);
+    if (!policyCurrent()) return;
+    tabs = await pruneManagedTabs(tabs, reply.data, nonDiscardable, closable, policyCurrent);
+    if (protectionWork) {
+      let changed = false;
+      for (const tab of tabs) {
+        if (!policyCurrent()) break;
+        if (!Number.isInteger(tab && tab.id)) continue;
+        const key = String(tab.id);
+        const custody = discardProtectedTabs[key];
+        const ours = Boolean(custody);
+        const conversation = conversationForTab(tab);
+        const carrying = custody && custody !== true && Array.isArray(reply.data.commandIds) &&
+          reply.data.commandIds.includes(custody.commandId) && Date.now() >= custody.at &&
+          Date.now() - custody.at < COMMAND_TAB_PROTECTION_MS &&
+          (!custody.conversationId || custody.conversationId === conversation) &&
+          (!tab.pendingUrl || tab.pendingUrl === tab.url ||
+            !conversation && tab.pendingUrl === custody.url);
+        if (carrying && conversation && !custody.conversationId) {
+          custody.conversationId = conversation;
+          changed = true;
+        }
+        // Legacy input openings still use their marker; a retired command cannot borrow it.
+        const opening = custody === true && !conversation && /[?&#](?:clf|cos-input)=/.test(tab.pendingUrl || tab.url || '');
+        const protect = opening || carrying || nonDiscardable.has(conversation);
+        if (custody && custody !== true && !carrying && protect) {
+          discardProtectedTabs[key] = true;
+          changed = true;
+        }
+        if (protect && tab.autoDiscardable !== false) {
+          try {
+            await chrome.tabs.update(tab.id, { autoDiscardable: false });
+            if (!ours) {
+              discardProtectedTabs[key] = true;
+              changed = true;
+            }
+          } catch {
+            // The tab changed after the scan. Its lifecycle event or the next pass reconciles it.
+          }
+        } else if (!protect && ours) {
+          try {
+            await chrome.tabs.update(tab.id, { autoDiscardable: true });
+            delete discardProtectedTabs[key];
+            changed = true;
+          } catch {
+            // Keep ownership so a transient failure cannot leave the tab protected forever.
+          }
+        }
+      }
+      if (changed) await persistLive().catch(() => undefined);
+    }
+    if (repairs.length === 0) return clearRetryIfIdle();
+  }));
+  return { completed: Promise.all(work).then(() => undefined) };
 }
 
 /** "changed-progress:app-progress" from a second repair check that saw the page move. */
@@ -3967,181 +4076,177 @@ function repairChangeDetail(latest) {
   return `changed-${part}${by}`;
 }
 
-async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
-    // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
-    // may have created a tab, and the scan has to be the state immediately before the action or
-    // the duplicate rule below is deciding on a tab list that no longer exists.
-    let live = [];
-    try {
-      live = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
-    } catch {
-      return;
-    }
-    const candidates = live.filter((tab) => conversationForTab(tab) === conversationId &&
-      (!suspended || tab.discarded === true || tab.frozen === true));
-    // One chat is one tab. Bailing out on two copies left the chat broken *and* left the
-    // duplicate sitting there, so the ambiguity is resolved instead: reload the copy this
-    // worker's registry already binds to the conversation, falling back to the lowest tab id so
-    // two passes never pick differently. A tab is only ever created when the chat has none.
-    const owned = candidates.filter((tab) => tabConversations[tab.id] === conversationId);
-    const [target] = (owned.length > 0 ? owned : candidates).sort((a, b) => a.id - b.id);
-    const repairAction = target ? 'reloaded' : 'reopened';
-    try {
-      const documentId = target ? tabDocuments[String(target.id)] : null;
-      // Suspension grants a reload of a still-suspended shell, never a new tab.
-      if (suspended) {
-        if (!target) continue;
-        const documentId = tabDocuments[String(target.id)];
-        const current = await chrome.tabs.get(target.id);
-        if (current.pendingUrl || conversationForTab(current) !== conversationId ||
-            (current.discarded !== true && current.frozen !== true) ||
-            tabDocuments[String(target.id)] !== documentId) continue;
-      }
-      if (!target && policy.browserOnly === true) continue;
-      // Select the working tab within Chrome without stealing OS focus from the
-      // desktop app. Tab selection and window activation are separate operations.
-      // In tab-group mode the tab sits in the user's own window, where selecting it would switch
-      // what they are looking at (#128); only the app's background window is ours to select in.
-      if (target && focus && (backgroundPlacement !== 'group' ||
-          target.windowId === (await storedBackgroundWindow().catch(() => null))?.id)) {
-        await chrome.tabs.update(target.id, { active: true });
-      }
-      // The tab scan can yield while attribution recovers or a final/new question
-      // retires an interrupted-response repair. Claim only at the action boundary.
-      if (requiresClaim) {
-        // A responsive document flushes native progress and manual Stop before
-        // main revalidates its original grant. An unresponsive page contributes
-        // no evidence; main still owns its existing bounded repair authority.
-        // A compaction pickup is authorized by its exact WAL token/phase. Its
-        // own busy page is what it may recover, not an ordinary turn to keep idle.
-        const inspectTurn = target && !suspended;
-        const draftOnly = reason === 'compaction';
-        // The exact texts the app sent into this chat by itself: one restored into the box is its own
-        // leftover, not the person's draft (#2074).
-        const own = Array.isArray(ownSent) ? { ownSent } : {};
-        const check = inspectTurn ? await tabReply(target.id,
-          { type: 'clf-repair-check', conversationId, draftOnly, ...own }, documentId ? { documentId } : undefined) : null;
-        if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
-        if (check?.safe === false) {
-          // The repair stays handed for the next pass; the app logs once why the page held it.
-          await call(`/status?repairHeld=${encodeURIComponent(token)}&why=${encodeURIComponent(check.why || 'unknown')}`);
-          continue;
-        }
-        const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
-        if (!claim.ok || claim.data?.allowed !== true) continue;
-        if (target && !suspended) {
-          const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, ...own,
-            ...(check?.safe === true ? { expected: { revision: check.revision, turnId: check.turnId, questionId: check.questionId } } : {}) },
-            documentId ? { documentId } : undefined) : null;
-          const tab = await chrome.tabs.get(target.id);
-          // What exactly stopped the action, so the app's log can say it (#1086): the second
-          // check's own reason, a first check the page never answered, or the tab itself.
-          const changed = tab.pendingUrl ? 'navigating'
-            : conversationForTab(tab) !== conversationId ? 'other-chat'
-            : tabDocuments[String(target.id)] !== documentId ? 'new-document'
-            : !inspectTurn ? null
-            : latest?.safe === false ? (latest.why === 'changed' ? repairChangeDetail(latest) : latest.why || 'unknown')
-            : !check?.safe && latest?.safe === true ? 'first-unanswered' : null;
-          if (changed) {
-            // No browser action occurred. Release only this exact claim; a
-            // concurrently retired episode cannot be reconstructed by this ACK.
-            await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(changed)}`);
-            continue;
-          }
-        }
-      }
-      if (target && suspended && requiresClaim) {
-        const tab = await chrome.tabs.get(target.id);
-        const changed = tab.pendingUrl ? 'navigating' : conversationForTab(tab) !== conversationId ? 'other-chat'
-          : tab.discarded !== true && tab.frozen !== true ? 'woke-up'
-          : tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
-        if (changed) {
-          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(changed)}`);
-          continue;
-        }
-      }
-      if (target && reason === 'compaction' && requiresClaim) {
-        // A responsive source already owns the durable compaction ticket. Reloading that exact
-        // document destroys an in-progress settle/Stop attempt and can create a two-minute loop
-        // where the watchdog keeps interrupting the recovery it is meant to help. Ask the current
-        // document to retry its own ticket first; only an unavailable/stale page falls through to
-        // the reload path below. The content script still has to pass every source Stop/Send fence.
-        const resumed = await tabReply(target.id,
-          { type: 'clf-resume-compaction', conversationId }, documentId ? { documentId } : undefined);
-        if (resumed?.accepted === true) {
-          await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=resumed`);
-          continue;
-        }
-      }
-      if (target && (reason === 'unattributed' || reason === 'blind' || reason === 'assistant-error')) {
-        // An attribution refresh exists to make a live page report again, not to rescue a
-        // broken one, and a reload in the middle of a stream ends that stream: ChatGPT answers
-        // it with "Resume stream unavailable" or "could not be loaded", and the turn is lost.
-        // Reported in #393 and measured on 2026-09-26. Interrupted-response recovery has the
-        // same destructive edge once ChatGPT has already recovered: keep a resumed stream queued
-        // for another pass, and retire the episode without navigation only after its exact
-        // transport error has disappeared. A still-visible error keeps the existing reload path.
-        const status = await tabReply(target.id, { type: 'clf-page-status' },
-          documentId ? { documentId } : undefined);
-        if (status?.ok === true && status.conversationId !== conversationId) {
-          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=other-chat`);
-          continue;
-        }
-        if (status?.ok === true && status.streaming === true &&
-            (reason !== 'assistant-error' || status.assistantError === false)) {
-          // Not a failure: ChatGPT is answering, and the app says so instead of "Reload failed".
-          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=streaming${status.approval === true ? '&approval=1' : ''}`);
-          continue;
-        }
-        if (reason === 'assistant-error' && status?.ok === true && status.assistantError === false) {
-          await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved`);
-          continue;
-        }
-      }
-      if (target && reason === 'silence' && continueFollows) {
-        // A silent chat whose page still shows ChatGPT's own transport error ("Connection
-        // interrupted. Waiting for the complete answer", a delivery timeout) is not helped by a
-        // reload: on 2026-10-12 each such reload left the prime on the same card or ran into
-        // ChatGPT's history limit ("this conversation could not be loaded"), while Stop and a
-        // Continue got it working at once. The app files that Continue when this repair is
-        // confirmed, and its delivery presses Stop first when ChatGPT still shows it, so the
-        // page is left as it is. Only when the app says that Continue will follow: with automatic
-        // recovery off and no Goal nothing is filed, and the reload stays the chat's one chance.
-        const status = await tabReply(target.id, { type: 'clf-page-status' },
-          documentId ? { documentId } : undefined);
-        if (status?.ok === true && status.assistantError === true) {
-          await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved`);
-          continue;
-        }
-      }
-      if (target && reason === 'no-tab') {
-        // A no-tab repair exists to give the chat a tab. When it has one again by now, it is
-        // usually the tab a worker wake or another command just opened for it, and reloading that
-        // tab cut its page off in the middle of the send (#864, #882). A tab that is still loading
-        // or answers is the repair; only a silent one is reloaded.
-        const tab = await chrome.tabs.get(target.id);
-        const loading = tab.status === 'loading' || Boolean(tab.pendingUrl);
-        const status = loading ? null : await tabReply(target.id, { type: 'clf-page-status' },
-          documentId ? { documentId } : undefined);
-        if (loading || status?.ok === true) {
-          await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=present`);
-          continue;
-        }
-      }
-      if (target) await chrome.tabs.reload(target.id);
-      else {
-        await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, policy.background === true, focus);
-      }
-    } catch {
-      // A tab changed between the scan and action, or Chrome refused it. Report the exact failed
-      // handout so the app can show the failure while keeping the same repair retryable. The
-      // rest of the batch is unaffected: these are separate chats and separate failures.
-      await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=error`);
-      continue;
-    }
-    await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=${repairAction}`);
+async function repairBrowserConversation({ conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent }, policy) {
+  // Scan at the exact conversation action boundary, not at status publication.
+  let live = [];
+  try {
+    live = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+  } catch {
+    return;
   }
+  const candidates = live.filter((tab) => conversationForTab(tab) === conversationId &&
+    (!suspended || tab.discarded === true || tab.frozen === true));
+  // One chat is one tab. Bailing out on two copies left the chat broken *and* left the
+  // duplicate sitting there, so the ambiguity is resolved instead: reload the copy this
+  // worker's registry already binds to the conversation, falling back to the lowest tab id so
+  // two passes never pick differently. A tab is only ever created when the chat has none.
+  const owned = candidates.filter((tab) => tabConversations[tab.id] === conversationId);
+  const [target] = (owned.length > 0 ? owned : candidates).sort((a, b) => a.id - b.id);
+  const repairAction = target ? 'reloaded' : 'reopened';
+  try {
+    const documentId = target ? tabDocuments[String(target.id)] : null;
+    // Suspension grants a reload of a still-suspended shell, never a new tab.
+    if (suspended) {
+      if (!target) return;
+      const documentId = tabDocuments[String(target.id)];
+      const current = await chrome.tabs.get(target.id);
+      if (current.pendingUrl || conversationForTab(current) !== conversationId ||
+          (current.discarded !== true && current.frozen !== true) ||
+          tabDocuments[String(target.id)] !== documentId) return;
+    }
+    if (!target && policy.browserOnly === true) return;
+    // Select the working tab within Chrome without stealing OS focus from the
+    // desktop app. Tab selection and window activation are separate operations.
+    // In tab-group mode the tab sits in the user's own window, where selecting it would switch
+    // what they are looking at (#128); only the app's background window is ours to select in.
+    if (target && focus && (backgroundPlacement !== 'group' ||
+        target.windowId === (await storedBackgroundWindow().catch(() => null))?.id)) {
+      await chrome.tabs.update(target.id, { active: true });
+    }
+    // The tab scan can yield while attribution recovers or a final/new question
+    // retires an interrupted-response repair. Claim only at the action boundary.
+    if (requiresClaim) {
+      // A responsive document flushes native progress and manual Stop before
+      // main revalidates its original grant. An unresponsive page contributes
+      // no evidence; main still owns its existing bounded repair authority.
+      // A compaction pickup is authorized by its exact WAL token/phase. Its
+      // own busy page is what it may recover, not an ordinary turn to keep idle.
+      const inspectTurn = target && !suspended;
+      const draftOnly = reason === 'compaction';
+      // The exact texts the app sent into this chat by itself: one restored into the box is its own
+      // leftover, not the person's draft (#2074).
+      const own = Array.isArray(ownSent) ? { ownSent } : {};
+      const check = inspectTurn ? await tabReply(target.id,
+        { type: 'clf-repair-check', conversationId, draftOnly, ...own }, documentId ? { documentId } : undefined) : null;
+      if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
+      if (check?.safe === false) {
+        // The repair stays handed for the next pass; the app logs once why the page held it.
+        await call(`/status?repairHeld=${encodeURIComponent(token)}&why=${encodeURIComponent(check.why || 'unknown')}`);
+        return;
+      }
+      const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
+      if (!claim.ok || claim.data?.allowed !== true) return;
+      if (target && !suspended) {
+        const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, ...own,
+          ...(check?.safe === true ? { expected: { revision: check.revision, turnId: check.turnId, questionId: check.questionId } } : {}) },
+          documentId ? { documentId } : undefined) : null;
+        const tab = await chrome.tabs.get(target.id);
+        // What exactly stopped the action, so the app's log can say it (#1086): the second
+        // check's own reason, a first check the page never answered, or the tab itself.
+        const changed = tab.pendingUrl ? 'navigating'
+          : conversationForTab(tab) !== conversationId ? 'other-chat'
+          : tabDocuments[String(target.id)] !== documentId ? 'new-document'
+          : !inspectTurn ? null
+          : latest?.safe === false ? (latest.why === 'changed' ? repairChangeDetail(latest) : latest.why || 'unknown')
+          : !check?.safe && latest?.safe === true ? 'first-unanswered' : null;
+        if (changed) {
+          // No browser action occurred. Release only this exact claim; a
+          // concurrently retired episode cannot be reconstructed by this ACK.
+          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(changed)}`);
+          return;
+        }
+      }
+    }
+    if (target && suspended && requiresClaim) {
+      const tab = await chrome.tabs.get(target.id);
+      const changed = tab.pendingUrl ? 'navigating' : conversationForTab(tab) !== conversationId ? 'other-chat'
+        : tab.discarded !== true && tab.frozen !== true ? 'woke-up'
+        : tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
+      if (changed) {
+        await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(changed)}`);
+        return;
+      }
+    }
+    if (target && reason === 'compaction' && requiresClaim) {
+      // A responsive source already owns the durable compaction ticket. Reloading that exact
+      // document destroys an in-progress settle/Stop attempt and can create a two-minute loop
+      // where the watchdog keeps interrupting the recovery it is meant to help. Ask the current
+      // document to retry its own ticket first; only an unavailable/stale page falls through to
+      // the reload path below. The content script still has to pass every source Stop/Send fence.
+      const resumed = await tabReply(target.id,
+        { type: 'clf-resume-compaction', conversationId }, documentId ? { documentId } : undefined);
+      if (resumed?.accepted === true) {
+        await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=resumed`);
+        return;
+      }
+    }
+    if (target && (reason === 'unattributed' || reason === 'blind' || reason === 'assistant-error')) {
+      // An attribution refresh exists to make a live page report again, not to rescue a
+      // broken one, and a reload in the middle of a stream ends that stream: ChatGPT answers
+      // it with "Resume stream unavailable" or "could not be loaded", and the turn is lost.
+      // Reported in #393 and measured on 2026-09-26. Interrupted-response recovery has the
+      // same destructive edge once ChatGPT has already recovered: keep a resumed stream queued
+      // for another pass, and retire the episode without navigation only after its exact
+      // transport error has disappeared. A still-visible error keeps the existing reload path.
+      const status = await tabReply(target.id, { type: 'clf-page-status' },
+        documentId ? { documentId } : undefined);
+      if (status?.ok === true && status.conversationId !== conversationId) {
+        await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=other-chat`);
+        return;
+      }
+      if (status?.ok === true && status.streaming === true &&
+          (reason !== 'assistant-error' || status.assistantError === false)) {
+        // Not a failure: ChatGPT is answering, and the app says so instead of "Reload failed".
+        await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=streaming${status.approval === true ? '&approval=1' : ''}`);
+        return;
+      }
+      if (reason === 'assistant-error' && status?.ok === true && status.assistantError === false) {
+        await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved`);
+        return;
+      }
+    }
+    if (target && reason === 'silence' && continueFollows) {
+      // A silent chat whose page still shows ChatGPT's own transport error ("Connection
+      // interrupted. Waiting for the complete answer", a delivery timeout) is not helped by a
+      // reload: on 2026-10-12 each such reload left the prime on the same card or ran into
+      // ChatGPT's history limit ("this conversation could not be loaded"), while Stop and a
+      // Continue got it working at once. The app files that Continue when this repair is
+      // confirmed, and its delivery presses Stop first when ChatGPT still shows it, so the
+      // page is left as it is. Only when the app says that Continue will follow: with automatic
+      // recovery off and no Goal nothing is filed, and the reload stays the chat's one chance.
+      const status = await tabReply(target.id, { type: 'clf-page-status' },
+        documentId ? { documentId } : undefined);
+      if (status?.ok === true && status.assistantError === true) {
+        await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved`);
+        return;
+      }
+    }
+    if (target && reason === 'no-tab') {
+      // A no-tab repair exists to give the chat a tab. When it has one again by now, it is
+      // usually the tab a worker wake or another command just opened for it, and reloading that
+      // tab cut its page off in the middle of the send (#864, #882). A tab that is still loading
+      // or answers is the repair; only a silent one is reloaded.
+      const tab = await chrome.tabs.get(target.id);
+      const loading = tab.status === 'loading' || Boolean(tab.pendingUrl);
+      const status = loading ? null : await tabReply(target.id, { type: 'clf-page-status' },
+        documentId ? { documentId } : undefined);
+      if (loading || status?.ok === true) {
+        await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=present`);
+        return;
+      }
+    }
+    if (target) await chrome.tabs.reload(target.id);
+    else {
+      await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, policy.background === true, focus);
+    }
+  } catch {
+    // A tab changed between the scan and action, or Chrome refused it. Report the exact failed
+    // handout so the app can show the failure while keeping the same repair retryable. The
+    // other conversations have independent owners and are unaffected.
+    await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=error`);
+    return;
+  }
+  await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=${repairAction}`);
 }
 
 function conversationStillOpen(conversationId) {
@@ -4330,7 +4435,7 @@ async function releaseTab(tab, expected = null, expectedDocument = null, expecte
   // the same document and await its claim through that queue: awaiting it here
   // deadlocks New Chat reuse. Request the existing flight's next pass, then release
   // tab ownership so the elected document can claim its queued input.
-  if (delivered.pending === 0) void maintain(true).catch(() => undefined);
+  if (delivered.pending === 0) void maintain().catch(() => undefined);
   return { ok: true, closed: delivered.pending === 0, pendingClose: delivered.pending };
 }
 
@@ -4729,7 +4834,7 @@ const HANDLERS = {
       if (keepAwake) await noteKeepAwake(result.tab, result.documentId, true);
       result = { ...result, keepAwake };
     }
-    if (result?.ok === true) void maintain(true).catch(() => undefined);
+    if (result?.ok === true) void maintain().catch(() => undefined);
     if (result && result.ok === true) void recoverDeferredRevivals().catch(() => undefined);
     return result;
   },
@@ -5721,7 +5826,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
       // chat's address learns it now. Messages reach such a page at once; its timers do not.
       if (same) void tabReply(id, { type: 'clf-route-changed' }, { documentId }).catch(() => undefined);
       await renderingLeases(() => activeTabs?.navigation(id, same ? tab : null));
-      if (rendering && same) return maintain(true);
+      if (rendering && same) return maintain();
     }).catch(() => undefined);
   }
   const fullNavigation = changeInfo.status === 'loading';
@@ -5737,9 +5842,9 @@ chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
     // app's current claim/receipt still decides whether anything may be sent.
     void load().then(async () => {
       if (Object.values(inputOpenings).some(opening => opening.tab === id) ||
-          discardProtectedTabs[String(id)]?.commandId) return maintain(true);
+          discardProtectedTabs[String(id)]?.commandId) return maintain();
       const owner = (await chrome.storage.session.get('modelCatalogOwner')).modelCatalogOwner;
-      if (owner?.tab === id && !owner.handedToInput) return maintain(true);
+      if (owner?.tab === id && !owner.handedToInput) return maintain();
     }).catch(() => undefined);
     void (async () => {
       const key = String(id);
@@ -6380,15 +6485,11 @@ if (chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 
     void chrome.storage.local.remove(BACKGROUND_WINDOW_MIRROR).catch(() => undefined);
     // Tab-group ids are per browser session too (#128).
     void chrome.storage.local.remove(BACKGROUND_GROUP_MIRROR).catch(() => undefined);
-    void load()
-      .then(() => drainCommandAcks())
-      .then(() => drain())
-      .then(() => drainCloses())
-      .then(() => recoverDeferredRevivals())
-      // The browser just came back; the app may have been waiting the whole time it was gone.
-      .then(() => maintain())
-      .catch(() => undefined)
-      .then(() => scheduleRetry());
+    void load().then(() => {
+      void maintain().catch(() => undefined);
+      void drainCommandAcks().then(() => drain()).then(() => drainCloses())
+        .then(() => recoverDeferredRevivals()).catch(() => undefined);
+    }).catch(() => undefined).then(() => scheduleRetry());
   });
 }
 
@@ -6424,18 +6525,11 @@ if (chrome.alarms && chrome.alarms.onAlarm && typeof chrome.alarms.onAlarm.addLi
     if (!alarm || alarm.name !== RETRY_ALARM) return;
     // Independent of the command passes below: a failure in either never holds up the other.
     void drainWorkerArchive().catch(() => undefined);
-    void drainCommandAcks()
-      .then(() => drain())
-      .then(() => drainCloses())
-      .then(() => maintain())
-      .catch(() => undefined)
-      .then(() => {
-        // Re-armed here and nowhere else. Every other caller of scheduleRetry() finds the
-        // alarm already standing and leaves it alone, which is what keeps a burst of failing
-        // requests from pushing the next pass further and further away.
-        retryAlarmScheduled = false;
-        scheduleRetry();
-      });
+    void drainCommandAcks().then(() => drain()).then(() => drainCloses()).catch(() => undefined);
+    void maintain().catch(() => undefined);
+    // The alarm is a browser wake source, not a completion deadline for unrelated work.
+    retryAlarmScheduled = false;
+    void load().then(() => scheduleRetry()).catch(() => undefined);
   });
 }
 
@@ -6496,14 +6590,18 @@ if (chrome.tabs?.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'func
 }
 
 async function askChatGptSignedIn(tabId) {
-  const [frame] = await chrome.scripting.executeScript({ target: { tabId }, func: async () => {
+  // A frozen renderer may never begin the in-page fetch. The existing
+  // browser-read deadline must cover the script dispatch as well as the
+  // fetch's four-second network deadline. Unknown stays unknown.
+  const frames = await browserReply(() => chrome.scripting.executeScript({ target: { tabId }, func: async () => {
     try {
       const response = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(4000) });
       if (!response.ok) return null;
       const session = await response.json();
       return Boolean(session && typeof session === 'object' && (session.accessToken || session.user));
     } catch { return null; }
-  } });
+  } }), 5000);
+  const frame = frames?.[0];
   return typeof frame?.result === 'boolean' ? frame.result : null;
 }
 

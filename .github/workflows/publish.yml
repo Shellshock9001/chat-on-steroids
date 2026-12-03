@@ -122,13 +122,12 @@ jobs:
         with:
           node-version: 22
 
-      # Same stamp as the packaged app, so app and add-on agree on the build they run.
+      # Shared release builder stamps the actual Gecko manifest and runtime payload.
       - name: Stage the Firefox add-on
         env:
           FIREFOX_BUILD: ${{ inputs.firefox_build }}
         run: |
           set -euo pipefail
-          node scripts/write-extension-stamp.mjs
           node scripts/stage-firefox-extension.mjs release/firefox-extension
           npx --yes web-ext@10.7.0 lint --source-dir release/firefox-extension --self-hosted
 

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 // @ts-expect-error Packaging scripts are plain ESM JavaScript.
 import { firefoxManifest, stageFirefoxExtension } from '../scripts/stage-firefox-extension.mjs';
+// @ts-expect-error Packaging scripts are plain ESM JavaScript.
+import { verifyExtensionDirectory } from '../scripts/write-extension-stamp.mjs';
 import { APP_VERSION } from '../src/main/version.js';
 
 const root = process.cwd();
@@ -53,7 +55,7 @@ describe('Firefox companion packaging groundwork', () => {
       gecko: {
         id: 'companion@chatonsteroids.app',
         strict_min_version: '140.0',
-        update_url: 'https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/firefox-updates.json',
+        update_url: 'https://github.com/Shellshock9001/chat-on-steroids/releases/latest/download/firefox-updates.json',
         data_collection_permissions: { required: ['personalCommunications', 'websiteContent'] }
       },
       // Mozilla's validator (2026-10-15): data_collection_permissions arrived in Firefox for
@@ -84,6 +86,7 @@ describe('Firefox companion packaging groundwork', () => {
       'popup.html', 'popup.css', 'popup.js', 'icons/icon16.png', 'icons/icon128.png', 'LICENSE'
     ]) await expect(fs.stat(path.join(target, ...relative.split('/')))).resolves.toBeTruthy();
     expect(await fs.readFile(path.join(extensionRoot, 'manifest.json'), 'utf8')).toBe(sourceManifestText);
+    expect(verifyExtensionDirectory(target).build).toMatch(/^[0-9a-f]{12}$/);
   });
 
   it('refuses a staging destination outside the release directory', async () => {
@@ -124,7 +127,10 @@ describe('Firefox companion packaging groundwork', () => {
     await fs.writeFile(path.join(target, 'stale.txt'), 'old fixture output');
     await stageFirefoxExtension(target);
     expect(await fs.stat(path.join(target, 'stale.txt')).catch(() => null)).toBeNull();
-    expect(await fs.readFile(path.join(target, 'background.js'), 'utf8'))
+    const worker = await fs.readFile(path.join(target, 'background.js'), 'utf8');
+    expect(worker).toMatch(/const workerStampValue = '[0-9a-f]{12}';/);
+    expect(worker.replace(/const workerStampValue = '[0-9a-f]{12}';/, "const workerStampValue = '';"))
       .toBe(await fs.readFile(path.join(extensionRoot, 'background.js'), 'utf8'));
+    expect(verifyExtensionDirectory(target).stamp).not.toBe(verifyExtensionDirectory(target).build);
   });
 });

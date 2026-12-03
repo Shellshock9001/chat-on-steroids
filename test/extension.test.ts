@@ -1037,9 +1037,9 @@ it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missi
     const reload = vi.fn();
     const create = vi.fn();
     const call = vi.fn(async () => ({ ok: true }));
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    const source = backgroundSource.slice(backgroundSource.indexOf('async function repairBrowserConversation('),
       backgroundSource.indexOf('\nfunction conversationStillOpen('));
-    const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    const repair = vm.runInNewContext(`${source}\nrepairBrowserConversation`, {
       tabConversations: { '71': conversationId }, tabDocuments: { '71': 'suspended-document' },
       conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
       createChatTab: create, call,
@@ -1053,7 +1053,7 @@ it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missi
         }
       } }, CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
     });
-    await repair([{ conversationId, token: 'suspension', suspended: true }], {});
+    await repair({ conversationId, token: 'suspension', suspended: true }, {});
     expect(reload).toHaveBeenCalledTimes(state === 'discarded' || state === 'frozen' ? 1 : 0);
     expect(create).not.toHaveBeenCalled();
   }
@@ -1073,9 +1073,9 @@ it.each(['still-frozen', 'woke', 'navigated', 'new-document'] as const)(
       }
       return { ok: true, data: { allowed: true } };
     });
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    const source = backgroundSource.slice(backgroundSource.indexOf('async function repairBrowserConversation('),
       backgroundSource.indexOf('\nfunction conversationStillOpen('));
-    const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    const repair = vm.runInNewContext(`${source}\nrepairBrowserConversation`, {
       tabConversations: { '71': conversationId }, tabDocuments: documents,
       conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
       createChatTab: vi.fn(), call,
@@ -1084,7 +1084,7 @@ it.each(['still-frozen', 'woke', 'navigated', 'new-document'] as const)(
         ...(claimed && state === 'navigated' ? { url: 'https://example.com/' } : {})
       }) } }, CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
     });
-    await repair([{ conversationId, token: 'suspension-claim', reason: 'stalled', suspended: true, requiresClaim: true }], {});
+    await repair({ conversationId, token: 'suspension-claim', reason: 'stalled', suspended: true, requiresClaim: true }, {});
     expect(claimed).toBe(true);
     expect(reload).toHaveBeenCalledTimes(state === 'still-frozen' ? 1 : 0);
     expect(call.mock.calls.filter(([url]) => url.includes('repairFailed='))).toHaveLength(state === 'still-frozen' ? 0 : 1);
@@ -1892,7 +1892,9 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     expect(worker.tabsReload).not.toHaveBeenCalled();
     expect(worker.tabsCreate).toHaveBeenCalledWith({ url: `https://chatgpt.com/c/${OTHER}`, active: false });
     expect(worker.windowsUpdate).not.toHaveBeenCalled();
-    expect(asked).toEqual(['status', `repaired:${OTHER}`]);
+    expect(asked[0]).toBe('status');
+    expect(asked.filter(item => item !== 'status')).toEqual([`repaired:${OTHER}`]);
+    expect(worker.tabsCreate).toHaveBeenCalledTimes(1);
     expect(actions).toEqual(['reopened']);
   });
 
@@ -6474,16 +6476,16 @@ it.each([
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}`, discarded: false, frozen: false };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function repairBrowserConversation('),
     backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = vm.runInNewContext(`${source}\nrepairBrowserConversation`, {
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
     createChatTab: vi.fn(), call, tabReply: async () => status && { ...status, conversationId },
     chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
     CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
   });
-  await repair([{ conversationId, token: `stream-${reason}`, reason, suspended: false, continueFollows }], {});
+  await repair({ conversationId, token: `stream-${reason}`, reason, suspended: false, continueFollows }, {});
   expect(reload).toHaveBeenCalledTimes(reloads);
   const reported = call.mock.calls.map((args: unknown[]) => String(args[0]));
   if ((reason === 'assistant-error' && status?.ok === true && status.streaming !== true &&
@@ -6510,9 +6512,9 @@ it.each([true, false])('rejects another chat from the repair page check (streami
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function repairBrowserConversation('),
     backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = vm.runInNewContext(`${source}\nrepairBrowserConversation`, {
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
     createChatTab: vi.fn(), call,
@@ -6524,7 +6526,7 @@ it.each([true, false])('rejects another chat from the repair page check (streami
     chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
     CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
   });
-  await repair([{ conversationId, token: 'switched-chat', reason: 'unattributed' }], {});
+  await repair({ conversationId, token: 'switched-chat', reason: 'unattributed' }, {});
   expect(reload).not.toHaveBeenCalled();
   expect(call).toHaveBeenCalledExactlyOnceWith('/status?repairFailed=switched-chat&repairAction=reloaded&why=changed&detail=other-chat');
 });

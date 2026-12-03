@@ -21,15 +21,24 @@ function release(change: { manifest?: object; stamp?: string | null; omit?: stri
   const extensionEntries: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(change.manifest ?? { version: '2.1.21' }))
   };
-  if (change.stamp !== null) {
-    extensionEntries['build-stamp.txt'] = strToU8(change.stamp ?? '7b3057119b13\n');
-  }
   for (const name of EXTENSION_FILES) extensionEntries[name] = strToU8(name);
+  extensionEntries['background.js'] = strToU8("const workerStampValue = '';\n");
+  const digest = () => {
+    const hash = createHash('sha256');
+    for (const name of Object.keys(extensionEntries).sort((a, b) => a.localeCompare(b, 'en'))) {
+      hash.update(name + '\0');
+      hash.update(extensionEntries[name]!);
+    }
+    return hash.digest('hex').slice(0, 12);
+  };
+  const build = digest();
+  extensionEntries['background.js'] = strToU8("const workerStampValue = '" + build + "';\n");
+  if (change.stamp !== null) extensionEntries['build-stamp.txt'] = strToU8(change.stamp ?? digest() + '\n');
   const xpi = zipSync({ 'manifest.json': strToU8(JSON.stringify({ version: change.firefoxVersion ?? '2.1.21',
     browser_specific_settings: { gecko: { id: 'companion@chatonsteroids.app' } } })), 'META-INF/cose.sig': strToU8('signature') });
   const updates = Buffer.from(JSON.stringify({ addons: { 'companion@chatonsteroids.app': { updates: [{
     version: change.updatesVersion ?? '2.1.21',
-    update_link: `https://github.com/totec448-spec/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? '2.1.21'}/Chat-On-Steroids-Firefox.xpi`,
+    update_link: `https://github.com/Shellshock9001/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? '2.1.21'}/Chat-On-Steroids-Firefox.xpi`,
     update_hash: `sha256:${change.updatesHash ?? createHash('sha256').update(xpi).digest('hex')}` }] } } }));
   const sums: string[] = [];
   for (const name of RELEASE_FILES) {
@@ -68,6 +77,12 @@ it('reports missing files and a Chromium extension whose version or build stamp 
 it('reports a release without checksums instead of trusting its files', async () => {
   const folder = release({ afterSums: () => rmSync(path.join(dir, 'SHA256SUMS.txt')) });
   expect(await verifyReleaseAssets({ dir: folder, tag: 'v2.1.21' })).toEqual(['SHA256SUMS.txt is missing from the release.']);
+});
+
+it('rejects an extension whose package stamp is not the digest of the executing payload', async () => {
+  expect(await verifyReleaseAssets({ dir: release({ stamp: 'aaaaaaaaaaaa' }), tag: 'v2.1.21' })).toEqual([
+    'Chat-On-Steroids-Extension.zip: Extension package digest does not match release payload.'
+  ]);
 });
 
 // Firefox installs the signed add-on and follows firefox-updates.json from the latest release.

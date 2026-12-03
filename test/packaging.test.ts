@@ -827,7 +827,7 @@ Load command 11
     const steps = sign.steps as Array<Record<string, any>>;
     const script = steps.map(step => String(step.run ?? '')).join('\n');
     const env = JSON.stringify(steps.map(step => step.env ?? {}));
-    expect(script).toContain('node scripts/write-extension-stamp.mjs');
+    expect(script).not.toContain('node scripts/write-extension-stamp.mjs');
     expect(script).toContain('node scripts/stage-firefox-extension.mjs');
     // Self-hosted: the add-on names its own update_url, which the default (AMO-listed) lint refuses.
     expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ lint --source-dir \S+ --self-hosted/);

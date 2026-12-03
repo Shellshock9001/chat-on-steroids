@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
+import { verifyExtensionDirectory } from './write-extension-stamp.mjs';
 import { normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
@@ -126,6 +127,8 @@ if (targetPlatform === 'win32') {
   }
 }
 
+const extensionIdentity = verifyExtensionDirectory(path.join(resourcesDir, 'extension'));
+console.log('Verified packaged extension worker ' + extensionIdentity.build + ' / package ' + extensionIdentity.stamp);
 const extensionManifest = JSON.parse(readFileSync(path.join(resourcesDir, 'extension', 'manifest.json'), 'utf8'));
 if (extensionManifest.version !== expectedVersion) {
   throw new Error(`Packaged extension ${extensionManifest.version} does not match app ${expectedVersion}`);

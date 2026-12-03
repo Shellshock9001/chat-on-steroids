@@ -48,7 +48,8 @@ const pushed = vi.fn();
 async function post(route: string, body: unknown) {
   const response = await fetch(`http://127.0.0.1:${bridgePort()}${route}`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-extension-version': APP_VERSION,
-      'x-extension-protocol': String(BRIDGE_PROTOCOL), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body)
+      'x-extension-protocol': String(BRIDGE_PROTOCOL), 'x-extension-browser': 'inputintegrationbrowser01',
+      'x-extension-family': 'chrome', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body)
   });
   return { status: response.status, body: await response.json() as any };
 }
@@ -297,6 +298,32 @@ it('refuses the extension update while a message is being sent, and new claims w
     expect((await post('/input/claim', { id: second.id, owner: 'a-document', conversationId, requiresAuthorization: true })).body.input).toMatchObject({ id: second.id });
     await input.cancelInput(second.id);
   } finally { clock.mockRestore(); extensionPath.prepare = () => null; }
+});
+
+it('retires an absent authorized tab without replay or a global extension update deadlock', async () => {
+  const conversationId = randomUUID();
+  const session = await createSession({ title: 'Receipt lost with closed tab', conversationId });
+  const row = await input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto' });
+  const owner = '7:original-document:0';
+  expect((await post('/input/claim', { id: row.id, owner, conversationId, requiresAuthorization: true })).body.input).toMatchObject({ id: row.id });
+  expect(await input.authorizeBrowserInput(row.id, owner, conversationId)).toBe(true);
+  const status = () => post('/status', { openConversations: [] });
+  const claims = (await status()).body;
+  expect(claims.inputReceiptClaims).toContainEqual({ id: row.id, conversationId, claimOwner: owner });
+  expect(claims.inputs.some((entry: any) => entry.id === row.id)).toBe(false);
+  expect(claims.inputSendingIds).toContain(row.id);
+  expect((await post('/extension/update', {})).body).toMatchObject({ ready: false, hold: 'sending' });
+  const report = (claimOwner: string) => post('/input/opening-unavailable', { id: row.id, tab: 7, stage: 'ready', conversationId, claimOwner });
+  expect((await report('7:another-document:0')).body.ok).toBe(false);
+  expect((await report(owner)).body).toEqual({ ok: true });
+  const settled = (await input.listInputs()).find(entry => entry.id === row.id)!;
+  expect(settled).toMatchObject({ state: 'cancelled', owner, sendAuthorizedAt: expect.any(Number) });
+  expect(input.deliveryProof(settled)).toBe('unconfirmed');
+  expect((await status()).body.inputSendingIds).not.toContain(row.id);
+  expect(await input.claimBrowserInput(row.id, owner, conversationId, true)).toBeNull();
+  expect((await post('/extension/update', {})).body.hold).not.toBe('sending');
+  expect(await input.acknowledgeBrowserInput(row.id, owner, conversationId, 'late-native-receipt')).toBe(true);
+  expect(input.deliveryProof((await input.listInputs()).find(entry => entry.id === row.id)!)).toBe('sent');
 });
 
 // CodeRabbit on #1901: a claim could pass the reload check, wait for the send check, and take the
@@ -3686,7 +3713,7 @@ describe.each(['off', 'goal', 'loop'] as const)('shared automatic Continue (%s)'
     });
 });
 
-it('retires a lost authorized browser receipt so the session accepts and delivers the next user message', async () => {
+it('holds an uncertain authorized request until its exact page outcome, then admits distinct work', async () => {
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     const conversationId = randomUUID(), turnId = randomUUID();
@@ -3708,9 +3735,12 @@ it('retires a lost authorized browser receipt so the session accepts and deliver
     expect((await input.listInputs()).find(item => item.id === lost.id)?.state).toBe('browser');
     await expect(input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto', text: 'Second request' }))
       .rejects.toThrow('One message is already awaiting delivery');
-    // The bounded wait elapses across a restart, and the lost outcome is now visible.
-    now += 1;
+    // No elapsed wait grants a new Send. An exact page report can release
+    // the session without authorizing replay of the uncertain request.
+    now += 24 * 60 * 60_000;
     input.resetInputForTests();
+    expect((await input.listInputs()).find(item => item.id === lost.id)?.state).toBe('browser');
+    expect(await input.failBrowserInput(lost.id, 'lost-document', 'Native Send receipt was not confirmed.')).toBe(true);
     expect((await input.listInputs()).find(item => item.id === lost.id)).toMatchObject({
       state: 'cancelled',
       error: 'Stopped waiting for delivery confirmation. The message may already have been sent; it will not be resent.'
@@ -3723,11 +3753,7 @@ it('retires a lost authorized browser receipt so the session accepts and deliver
   } finally { clock.mockRestore(); }
 });
 
-// Measured 2026-09-27: first messages of app-started chats stayed in `browser` for days, so they got a
-// six-hour bound. The 2.1.41 release round showed that was still too long: an opening whose page died
-// right after Send sat invisible for hours and held every automatic extension update ("a message is
-// being sent"). A first message now gives up waiting like any other send; a late receipt still binds it.
-it('retires an opening send whose receipt never arrives after fifteen minutes, like any other send', async () => {
+it('retains an uncertain opening through long waits and accepts its exact late receipt', async () => {
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     const request = message(null, 'off');
@@ -3739,14 +3765,13 @@ it('retires an opening send whose receipt never arrives after fifteen minutes, l
     input.resetInputForTests();
     expect((await input.listInputs()).find(row => row.id === request.id)?.state).toBe('browser');
     expect((await post('/status', { openConversations: [] })).body.inputOpeningIds).toContain(request.id);
-    now += 2_000;
+    now += 24 * 60 * 60_000;
     input.resetInputForTests();
-    expect((await input.listInputs()).find(row => row.id === request.id)).toMatchObject({
-      state: 'cancelled',
-      error: 'Stopped waiting for delivery confirmation. The message may already have been sent; it will not be resent.'
-    });
+    expect((await input.listInputs()).find(row => row.id === request.id)).toMatchObject({ state: 'browser', owner });
     expect((await input.pendingBrowserInputs()).map(row => row.id)).not.toContain(request.id);
-    // The extension no longer counts it as a message being sent, so its update can go ahead.
+    const conversation = randomUUID();
+    expect(await input.acknowledgeBrowserInput(request.id, owner, conversation, 'late-native-user')).toBe(true);
+    expect((await input.listInputs()).find(row => row.id === request.id)).toMatchObject({ state: 'sent', conversationId: conversation });
     expect((await post('/status', { openConversations: [] })).body.inputOpeningIds).not.toContain(request.id);
   } finally { clock.mockRestore(); }
 });
@@ -3765,10 +3790,7 @@ describe('this install\'s connector names', () => {
   });
 });
 
-// 2026-10-14: a prime's answer broke ("Connection interrupted") and was reloaded; the user's
-// "weiter" for the running turn could not be taken by the page and was cancelled after 60 s.
-// Nothing was sent, so it is kept and delivered after the turn instead.
-it('keeps a message for the running turn that the page could not take, for after the turn', async () => {
+it('keeps a direct message after an observed loss of its never-authorized document', async () => {
   const conversationId = randomUUID(), turnId = randomUUID();
   const session = await createSession({ title: 'Message for a broken turn', conversationId });
   await post('/events', { conversationId, events: [
@@ -3784,6 +3806,10 @@ it('keeps a message for the running turn that the page could not take, for after
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     vi.setSystemTime(Date.now() + 61_000);
+    expect((await input.listInputs()).find(entry => entry.id === row.id)?.state).toBe('browser');
+    expect(await input.reconcileBrowserPlacement(row.id, () => true, conversationId, 'wrong-document')).toBe(false);
+    expect(await input.reconcileBrowserPlacement(row.id, () => true, conversationId, 'turn-page')).toBe('reopen');
+    expect(await input.authorizeBrowserInput(row.id, 'turn-page', conversationId)).toBe(false);
     const kept = (await input.listInputs()).find(entry => entry.id === row.id);
     expect(kept).toMatchObject({ state: 'queued', mode: 'after-turn', owner: null });
     expect(kept?.directTurn).toBeUndefined();
@@ -4046,7 +4072,7 @@ it("holds a scheduled run while other chats fill every slot, never the person's 
 });
 
 // CodeRabbit on #2051: time the app itself held a message is not the browser's minute.
-it('keeps a slot-held scheduled run queued past the pickup minute, also across a restart, and counts the minute from the release', async () => {
+it('keeps the original slot-held scheduled run queued across restart and a delayed pickup', async () => {
   const slots = await import('../src/main/chats-at-once.js');
   const bridgeSource = slots.workingChatsSourceForTests();
   let working = new Set<string>(['another-chat']);
@@ -4069,13 +4095,15 @@ it('keeps a slot-held scheduled run queued past the pickup minute, also across a
     await flushDurable(); input.resetInputForTests();
     now += 30_000;
     expect(await state()).toBe('queued');
-    // The slot frees: offered, and the browser's minute starts now.
+    // The slot frees: offer the original row, without a delivery deadline.
     working = new Set();
     expect((await input.pendingBrowserInputs()).some(item => item.id === scheduled.id)).toBe(true);
     now += 50_000;
     expect(await state()).toBe('queued');
     now += 15_000;
-    expect(await state()).toBe('failed');
+    expect(await state()).toBe('queued');
+    expect((await input.pendingBrowserInputs()).some(item => item.id === scheduled.id)).toBe(true);
+    await input.cancelInput(scheduled.id);
   } finally {
     clock.mockRestore();
     slots.resetChatsAtOnceForTests(); slots.setWorkingChatsSource(bridgeSource);
