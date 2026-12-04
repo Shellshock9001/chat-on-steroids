@@ -645,7 +645,7 @@ describe('input outbox', () => {
     await appendEvent(liveSessionId, {kind:'user_message',source:'extension',time:timestamp,
       messageId:'scene-prompt',inputId:id,conversationId:'chat-live-1',message:text('Create a scene lesson')});
     await appendEvent(liveSessionId, {kind:'turn_start',source:'extension',time:timestamp+1,turnId:'lesson-turn'});
-    expect((await call(`/v1/inputs/${id}/answer`)).body.state).toBe('pending');
+    expect((await call(`/v1/inputs/${id}/answer`)).body).toMatchObject({state:'pending',inputId:id,sessionId:liveSessionId,conversationId:'chat-live-1',turnId:'lesson-turn',turnIds:['lesson-turn'],inputPosition:expect.any(Number),nextInputPosition:null});
     const lesson = '# Scene lesson\n' + 'A'.repeat(14_000);
     await upsertMessageEvent(liveSessionId, {kind:'assistant_message',source:'extension',time:timestamp+2,
       messageId:'lesson-answer',turnId:'lesson-turn',message:text(lesson),final:true,state:'final'});
@@ -653,7 +653,7 @@ describe('input outbox', () => {
       turnId:'lesson-turn',outcome:'completed'});
     const result = await call(`/v1/inputs/${id}/answer`);
     expect(result.status).toBe(200);
-    expect(result.body).toMatchObject({state:'complete',inputId:id,turnId:'lesson-turn',text:lesson});
+    expect(result.body).toMatchObject({state:'complete',outcome:'completed',inputId:id,sessionId:liveSessionId,conversationId:'chat-live-1',turnId:'lesson-turn',messageId:'lesson-answer',position:expect.any(Number),revision:expect.any(Number),text:lesson});
     expect(result.body.timings).toMatchObject({
       inputCreatedAt:expect.any(Number),inputDeliveredAt:expect.any(Number),
       turnStartedAt:timestamp+1,turnCompletedAt:timestamp+3
@@ -662,6 +662,38 @@ describe('input outbox', () => {
     expect((await call(`/v1/inputs/${id}/answer?limit=1`)).status).toBe(400);
     expect((await call(`/v1/inputs/${id}/answer`,{})).status).toBe(401);
     expect((await call(`/v1/inputs/${randomUUID()}/answer`)).status).toBe(404);
+  });
+
+  it('recovers only an exact observed native input before its browser acknowledgment', async () => {
+    const session=await createSession({title:'Missing ACK',conversationId:'chat-missing-ack'});
+    const id=randomUUID();
+    await enqueueInput({id,sessionId:session.id,text:'Exact question',mode:'auto',dueAt:Date.now(),model:null,reasoningEffort:null});
+    expect(await claimBrowserInput(id,'ack-browser','chat-missing-ack')).not.toBeNull();
+    const time=Date.now();
+    await appendEvent(session.id,{kind:'user_message',source:'extension',time,messageId:'foreign-prompt',inputId:randomUUID(),conversationId:'chat-missing-ack',message:text('Exact question')});
+    expect((await call(`/v1/inputs/${id}/answer`)).body).toEqual({state:'pending'});
+    await appendEvent(session.id,{kind:'user_message',source:'extension',time:time+1,messageId:'exact-prompt',inputId:id,conversationId:'chat-missing-ack',message:text('Exact question')});
+    expect((await call(`/v1/inputs/${id}/answer`)).body).toMatchObject({state:'pending',inputId:id,sessionId:session.id,conversationId:'chat-missing-ack',inputPosition:expect.any(Number)});
+    await appendEvent(session.id,{kind:'turn_start',source:'extension',time:time+2,turnId:'ack-turn'});
+    await upsertMessageEvent(session.id,{kind:'assistant_message',source:'extension',time:time+3,messageId:'ack-answer',turnId:'ack-turn',message:text('Exact response'),final:true,state:'final'});
+    await appendEvent(session.id,{kind:'turn_end',source:'extension',time:time+4,turnId:'ack-turn',outcome:'completed'});
+    expect((await call(`/v1/inputs/${id}/answer`)).body).toMatchObject({state:'complete',inputId:id,turnId:'ack-turn',text:'Exact response'});
+  });
+
+  it('reports the exact non-completion outcome rather than leaving a stopped input pending forever', async () => {
+    const session = await createSession({title:'Stop result',conversationId:'chat-stop-result'});
+    const id = randomUUID();
+    await enqueueInput({id,sessionId:session.id,text:'Stop result question',mode:'auto',dueAt:Date.now(),model:null,reasoningEffort:null});
+    expect(await claimBrowserInput(id,'stop-browser','chat-stop-result')).not.toBeNull();
+    expect(await acknowledgeBrowserInput(id,'stop-browser','chat-stop-result','stop-prompt')).toBe(true);
+    const time=Date.now();
+    await appendEvent(session.id,{kind:'user_message',source:'extension',time,messageId:'stop-prompt',inputId:id,conversationId:'chat-stop-result',message:text('Stop result question')});
+    await appendEvent(session.id,{kind:'turn_start',source:'extension',time:time+1,turnId:'stop-turn'});
+    await appendEvent(session.id,{kind:'turn_end',source:'extension',time:time+2,turnId:'stop-turn',outcome:'stopped'});
+    const result=await call(`/v1/inputs/${id}/answer`);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({state:'ended',outcome:'stopped',inputId:id,sessionId:session.id,conversationId:'chat-stop-result',turnId:'stop-turn'});
+    expect(result.body).not.toHaveProperty('text');
   });
 
   it('returns only a retained image preview bound to the exact admitted input and turn', async () => {

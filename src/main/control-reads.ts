@@ -518,63 +518,82 @@ async function inputById(id: string, params: URLSearchParams): Promise<{ input: 
  */
 async function withInputTurn(id: string, project: (context: {
   entry: InputEntry; sessionId: string; turn: string; interval: SessionEvent[];
+  conversationId: string;
+  turnIds: string[]; inputPosition: number; nextInputPosition: number | null;
+  active: boolean;
   same: (event: SessionEvent) => boolean;
 }) => Promise<unknown>): Promise<unknown | undefined> {
   const entry = (await readInputReceipts()).find(row => row.id === id && row.purpose !== 'decision');
   if (!entry) return undefined;
-  if (entry.state === 'cancelled' || entry.state === 'failed') return { state: entry.state };
-  if (entry.state !== 'sent' || !entry.conversationId) return { state: 'pending' };
+  const proof = deliveryProof(entry);
+  if (proof === 'not_sent') return { state: entry.state };
+  if (proof === 'pending') return { state: 'pending' };
   const sessionId = entry.deliveredSessionId ?? entry.sessionId;
   if (!sessionId) return { state: 'pending' };
   return heavy(async () => {
     const session = await readSession(sessionId);
-    if (!session || session.conversationId !== entry.conversationId) return { state: 'pending' };
+    const conversationId = session?.conversationId;
+    if (!session || !conversationId || (entry.conversationId && session.conversationId !== entry.conversationId)) return { state: 'pending' };
     const timeline = session.timelineTurns;
     const events = await readEvents(sessionId, { kinds: ['user_message', 'turn_start', 'assistant_message', 'turn_end', 'native_image'] });
     const anchor = events.filter(event => event.kind === 'user_message' && event.inputId === id &&
-      (!event.conversationId || event.conversationId === entry.conversationId));
+      (!event.conversationId || event.conversationId === conversationId) &&
+      (proof === 'sent' || (event.messageId && !event.messageId.startsWith('input:') &&
+        (event.inputDelivery === 'confirmed' || (event.source === 'extension' && event.inputDelivery !== 'offered')))));
     if (anchor.length !== 1) return { state: anchor.length > 1 ? 'ambiguous' : 'pending' };
     const origin = positionOf(anchor[0]!);
     const after = events.filter(event => positionOf(event) > origin)
       .sort((a, b) => positionOf(a) - positionOf(b));
     const nextUser = after.findIndex(event => event.kind === 'user_message');
     const interval = nextUser === -1 ? after : after.slice(0, nextUser);
+    const scope = { inputId: id, sessionId, conversationId, inputPosition: origin,
+      nextInputPosition: nextUser === -1 ? null : positionOf(after[nextUser]!) };
     const turns = new Set(interval.filter(event => event.kind === 'turn_start' && event.turnId)
       .map(event => responseTurnId(timeline, event.turnId!)));
-    if (turns.size !== 1) return { state: turns.size > 1 ? 'ambiguous' : 'pending' };
+    if (turns.size !== 1) return { ...scope, state: turns.size > 1 ? 'ambiguous' : 'pending' };
     const [turn] = turns;
     const same = (event: typeof events[number]) => {
       const id = event.kind === 'assistant_message' ? effectiveFinalTurnId(timeline, event) : event.turnId;
       return !!id && responseTurnId(timeline, id) === turn;
     };
-    return project({ entry, sessionId, turn: turn!, interval, same });
+    return project({ entry, sessionId, conversationId, turn: turn!, interval, same,
+      turnIds: [...new Set([turn!, ...Object.keys(timeline ?? {}).filter(key => responseTurnId(timeline, key) === turn)])],
+      inputPosition: origin, nextInputPosition: nextUser === -1 ? null : positionOf(after[nextUser]!),
+      active: !!session.activeTurnId && responseTurnId(timeline, session.activeTurnId) === turn });
   });
 }
 
 async function inputAnswer(id: string, params: URLSearchParams): Promise<unknown | undefined> {
   parseQuery(params, {});
-  return withInputTurn(id, async ({ entry, sessionId, turn, interval, same }) => {
-    const ends = interval.filter(event => event.kind === 'turn_end' && same(event));
-    const completed = ends.find(event => event.kind === 'turn_end' && event.outcome === 'completed');
-    if (!completed)
-      return { state: 'pending' };
+  return withInputTurn(id, async ({ entry, sessionId, conversationId, turn, interval, same, active, turnIds, inputPosition, nextInputPosition }) => {
+    // The input's exact native turn is useful before its answer exists. A
+    // consumer must not infer ownership from an unrelated session-wide end.
+    const identity = { inputId: id, sessionId, conversationId, turnId: turn,
+      turnIds, inputPosition, nextInputPosition };
+    const end = interval.filter(event => event.kind === 'turn_end' && same(event))
+      .sort((a, b) => b.seq - a.seq)[0];
+    // An exact turn can be reopened after Stop. Never publish its old end
+    // as the current outcome while the recorder still owns an open turn.
+    if (active || !end || end.kind !== 'turn_end') return { ...identity, state: 'pending' };
+    const terminal = { ...identity, outcome: end.outcome };
+    if (end.outcome !== 'completed') return { ...terminal, state: 'ended' };
     const finals = interval.filter(event => event.kind === 'assistant_message' && event.final && !event.retracted && same(event));
-    if (finals.length !== 1) return { state: finals.length > 1 ? 'ambiguous' : 'pending' };
+    if (finals.length !== 1) return { ...terminal, state: finals.length > 1 ? 'ambiguous' : 'pending' };
     const final = finals[0]!;
-    if (final.kind !== 'assistant_message') return { state: 'pending' };
+    if (final.kind !== 'assistant_message') return { ...terminal, state: 'pending' };
     const message = final.message;
     const text = message.truncated
       ? message.assetId ? await readOverflowText(sessionId, message.assetId) : null
       : message.text;
-    if (!text?.trim()) return { state: 'pending' };
+    if (!text?.trim()) return { ...terminal, state: 'pending' };
     const started = interval.find(event => event.kind === 'turn_start' && same(event));
-    return { state: 'complete', text: redactSecretText(text), messageId: final.messageId ?? null,
-      turnId: turn, inputId: id,
+    return { ...terminal, state: 'complete', text: redactSecretText(text), messageId: final.messageId ?? null,
+      position: positionOf(final), revision: final.seq,
       timings: {
         inputCreatedAt: entry.createdAt,
         inputDeliveredAt: entry.deliveredAt ?? null,
         turnStartedAt: started?.time ?? null,
-        turnCompletedAt: completed.time
+        turnCompletedAt: end.time
       } };
   });
 }
